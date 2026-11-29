@@ -1,0 +1,203 @@
+import struct
+import unittest
+
+from bitlab.wiadomosci import (
+    MAGIC, odczytaj_adres_sieciowy, odczytaj_naglowek, odczytaj_pong, odczytaj_varint,
+    odczytaj_varstr, odczytaj_version, opisz_uslugi, podwojny_sha256, sprawdz_sume,
+    wytnij_wiadomosci, zbuduj_adres_sieciowy, zbuduj_ping, zbuduj_varint, zbuduj_varstr,
+    zbuduj_version, zbuduj_wiadomosc,
+)
+
+
+class TestNaglowek(unittest.TestCase):
+
+    def test_verack_bajt_w_bajt(self):
+        oczekiwane = bytes.fromhex("f9beb4d9" "76657261636b000000000000" "00000000" "5df6e0e2")
+        self.assertEqual(zbuduj_wiadomosc("verack", b""), oczekiwane)
+
+    def test_naglowek_ma_24_bajty_i_dobre_pola(self):
+        w = zbuduj_wiadomosc("ping", b"12345678")
+        self.assertEqual(len(w), 24 + 8)
+        nazwa, dlugosc, suma = odczytaj_naglowek(w[:24])
+        self.assertEqual(nazwa, "ping")
+        self.assertEqual(dlugosc, 8)
+        self.assertEqual(suma, podwojny_sha256(b"12345678")[:4])
+
+    def test_zly_magic(self):
+        zly = b"\x00\x00\x00\x00" + zbuduj_wiadomosc("verack", b"")[4:24]
+        with self.assertRaises(ValueError):
+            odczytaj_naglowek(zly)
+
+    def test_suma_kontrolna(self):
+        suma = podwojny_sha256(b"abc")[:4]
+        self.assertTrue(sprawdz_sume(b"abc", suma))
+        self.assertFalse(sprawdz_sume(b"abd", suma))
+
+
+class TestWytnijWiadomosci(unittest.TestCase):
+    """Bufor odbioru: z przypadkowych kawalkow skladamy cale wiadomosci"""
+
+    def setUp(self):
+        self.strumien = (zbuduj_version("1.2.3.4", 8333)
+                         + zbuduj_wiadomosc("verack", b"")
+                         + zbuduj_ping(12345))
+
+    def test_rozne_kawalki(self):
+        for rozmiar in (1, 7, 24, 100, 1000):
+            with self.subTest(kawalki_po=rozmiar):  
+                bufor = bytearray()
+                nazwy = []
+                for i in range(0, len(self.strumien), rozmiar):
+                    bufor += self.strumien[i:i + rozmiar]
+                    nazwy += [nazwa for nazwa, _ in wytnij_wiadomosci(bufor)]
+                self.assertEqual(nazwy, ["version", "verack", "ping"])
+                self.assertEqual(len(bufor), 0) 
+
+    def test_niedokonczona_wiadomosc_zostaje_w_buforze(self):
+        bufor = bytearray(self.strumien[:30])  
+        self.assertEqual(wytnij_wiadomosci(bufor), [])
+        self.assertEqual(len(bufor), 30)  # nic nie zginelo, czeka na reszte
+
+    def test_uszkodzona_wiadomosc(self):
+        zepsuta = bytearray(zbuduj_ping(12345))
+        zepsuta[-1] ^= 0xFF 
+        with self.assertRaises(ValueError):
+            wytnij_wiadomosci(zepsuta)
+
+
+class TestVarint(unittest.TestCase):
+
+    PRZYKLADY = [
+        (0, "00"),
+        (252, "fc"), # najwieksza na 1 bajcie
+        (253, "fdfd00"), # najmniejsza z fd
+        (1000, "fde803"),
+        (0xFFFF, "fdffff"),
+        (0x10000, "fe00000100"), # najmniejsza z fe
+        (0xFFFFFFFF, "feffffffff"),
+        (0x100000000, "ff0000000001000000"), # najmniejsza z ff
+        (0xFFFFFFFFFFFFFFFF, "ffffffffffffffffff"),
+    ]
+
+    def test_budowanie(self):
+        for liczba, hexy in self.PRZYKLADY:
+            with self.subTest(liczba=liczba):
+                self.assertEqual(zbuduj_varint(liczba).hex(), hexy)
+
+    def test_odczyt(self):
+        for liczba, hexy in self.PRZYKLADY:
+            with self.subTest(liczba=liczba):
+                dane = bytes.fromhex(hexy)
+                self.assertEqual(odczytaj_varint(dane, 0), (liczba, len(dane)))
+
+    def test_odczyt_od_srodka(self):
+        dane = b"\xaa\xbb" + zbuduj_varint(1000) + b"\xcc"
+        liczba, poz = odczytaj_varint(dane, 2)
+        self.assertEqual(liczba, 1000)
+        self.assertEqual(dane[poz], 0xCC)  
+
+    def test_bledy(self):
+        for zle in (b"", b"\xfd", b"\xfd\x01", b"\xfe\x01\x02\x03", b"\xff" + bytes(7)):
+            with self.subTest(dane=zle.hex()):
+                with self.assertRaises(ValueError):
+                    odczytaj_varint(zle, 0)
+        with self.assertRaises(ValueError):
+            zbuduj_varint(-1)
+        with self.assertRaises(ValueError):
+            zbuduj_varint(2 ** 64)
+
+
+class TestVarstr(unittest.TestCase):
+
+    def test_krotki(self):
+        v = zbuduj_varstr(b"/BitLab:0.1/")
+        self.assertEqual(v, b"\x0c/BitLab:0.1/")
+        self.assertEqual(odczytaj_varstr(v, 0), (b"/BitLab:0.1/", 13))
+
+    def test_pusty(self):
+        self.assertEqual(zbuduj_varstr(b""), b"\x00")
+        self.assertEqual(odczytaj_varstr(b"\x00", 0), (b"", 1))
+
+    def test_dlugi(self):
+        tekst = b"x" * 300  
+        v = zbuduj_varstr(tekst)
+        self.assertEqual(v[:3], b"\xfd\x2c\x01") 
+        self.assertEqual(odczytaj_varstr(v, 0), (tekst, 303))
+
+    def test_za_krotki(self):
+        with self.assertRaises(ValueError):
+            odczytaj_varstr(b"\x05abc", 0) 
+
+
+class TestAdresSieciowy(unittest.TestCase):
+
+    def test_ipv4_bajt_w_bajt(self):
+        b = zbuduj_adres_sieciowy("135.181.141.137", 8333, uslugi=1)
+        self.assertEqual(len(b), 26)
+        self.assertEqual(b[:8], struct.pack("<Q", 1))                           
+        self.assertEqual(b[8:24], bytes(10) + b"\xff\xff" + bytes([135, 181, 141, 137])) 
+        self.assertEqual(b[24:], b"\x20\x8d")                                  
+
+    def test_tam_i_z_powrotem(self):
+        for ip in ("135.181.141.137", "0.0.0.0", "2001:db8::1", "::1"):
+            with self.subTest(ip=ip):
+                b = zbuduj_adres_sieciowy(ip, 18333, uslugi=1033)
+                adres, poz = odczytaj_adres_sieciowy(b, 0)
+                self.assertEqual(adres, {"uslugi": 1033, "ip": ip, "port": 18333})
+                self.assertEqual(poz, 26)
+
+    def test_ipv6_z_dopiskiem_karty(self):
+        b = zbuduj_adres_sieciowy("fe80::1%12", 8333)
+        self.assertEqual(odczytaj_adres_sieciowy(b, 0)[0]["ip"], "fe80::1")
+
+    def test_za_krotki(self):
+        with self.assertRaises(ValueError):
+            odczytaj_adres_sieciowy(bytes(25), 0)
+
+
+class TestVersion(unittest.TestCase):
+
+    def test_nasz_version_tam_i_z_powrotem(self):
+        w = zbuduj_version("135.181.141.137", 8333)
+        nazwa, dlugosc, _ = odczytaj_naglowek(w[:24])
+        self.assertEqual(nazwa, "version")
+        self.assertEqual(dlugosc, len(w) - 24)
+
+        v = odczytaj_version(w[24:])
+        self.assertEqual(v["wersja"], 70016)
+        self.assertEqual(v["uslugi"], 0)
+        self.assertEqual(v["nazwa"], "/BitLab:0.1/")
+        self.assertEqual(v["wysokosc"], 0)
+        self.assertEqual(v["widzi_nas"]["ip"], "135.181.141.137") 
+        self.assertEqual(v["widzi_nas"]["port"], 8333)
+
+    def test_version_wezla_z_dluga_nazwa(self):
+        tresc = struct.pack("<iQq", 70016, 1033, 1_700_000_000)
+        tresc += zbuduj_adres_sieciowy("5.6.7.8", 50000) 
+        tresc += zbuduj_adres_sieciowy("0.0.0.0", 0)      
+        tresc += struct.pack("<Q", 42)                     
+        tresc += zbuduj_varstr(b"/" + b"x" * 298 + b"/")  
+        tresc += struct.pack("<i", 977949) + b"\x01"
+
+        v = odczytaj_version(tresc)
+        self.assertEqual(v["uslugi"], 1033)
+        self.assertEqual(len(v["nazwa"]), 300)
+        self.assertEqual(v["wysokosc"], 977949)
+        self.assertEqual(v["widzi_nas"], {"uslugi": 0, "ip": "5.6.7.8", "port": 50000})
+
+    def test_opisz_uslugi(self):
+        self.assertEqual(opisz_uslugi(0), [])
+        self.assertEqual(len(opisz_uslugi(1 | 8 | 1024)), 3)
+
+
+class TestPing(unittest.TestCase):
+
+    def test_ping_i_pong(self):
+        w = zbuduj_ping(0x1122334455667788)
+        self.assertEqual(w[:4], MAGIC)
+        self.assertEqual(odczytaj_naglowek(w[:24])[0], "ping")
+        self.assertEqual(odczytaj_pong(w[24:]), 0x1122334455667788)  # pong ma te sama tresc
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,24 @@
+# Python: skompilowane pliki, tworzone automatycznie przy uruchamianiu
+__pycache__/
+*.pyc
+
+# pip install -e . : pliki tworzone przy instalacji/budowaniu
+*.egg-info/
+build/
+dist/
+
+# srodowiska wirtualne Pythona 
+.venv/
+venv/
+
+# log programu
+bitlab.log
+
+# ustawienia edytorow
+.vscode/
+.idea/
+
+# pliki systemowe
+Thumbs.db
+desktop.ini
+.DS_Store

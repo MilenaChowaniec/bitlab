@@ -1,0 +1,252 @@
+"""Jedno polaczenie z wezlem Bitcoina"""
+
+import errno     
+import os     
+import random  
+import socket    
+import threading  
+import time    
+
+from .logi import log
+from .wiadomosci import (
+    odczytaj_pong, odczytaj_version,
+    wytnij_wiadomosci, zbuduj_ping, zbuduj_version, zbuduj_wiadomosc,
+)
+
+PORT = 8333 # port bitcoina
+LIMIT_PINGU = 10 # ile sekund czekamy na pong od wezla
+LIMIT_PRZYWITANIA = 10 # ile sekund czekamy na polaczenie TCP + version/verack
+
+LACZENIE_TRWA = (0, errno.EINPROGRESS, errno.EWOULDBLOCK, 10035)
+
+
+def blad_sieci(kod):
+    """Zamienia numer bledu z gniazda na OSError z czytelnym opisem"""
+    opis = getattr(socket, "errorTab", {}).get(kod) or os.strerror(kod)
+    return OSError(kod, opis)
+
+
+class Polaczenie:
+    """Jedno polaczenie z wezlem Bitcoina i wszystko, co o nim wiemy
+
+    Stan polaczenia:
+      "nowe"- obiekt utworzony
+      "laczenie"- czekamy, az system zestawi polaczenie TCP
+      "witanie" - TCP jest, wymieniamy version/verack
+      "gotowe" - przywitani
+      "zamkniete" - koniec
+    """
+
+    def __init__(self, adres, port, petla):
+        self.adres = adres 
+        self.port = port
+        self.petla = petla # petla zdarzen, ktora bedzie pilnowac naszego gniazda
+        self.gniazdo = None 
+        self.stan = "nowe"
+        self.blad = None # dlaczego polaczenie sie zakonczylo 
+        self.bufor = bytearray() 
+        self.kolejka = bytearray() 
+        self.version = None # slownik z danymi wezla z jego wiadomosci version
+        self.odebrane = 0 
+        self.pingi = 0 
+        self.ostatni_ping = None 
+
+        # Do przywitania:
+        self._dostalem_verack = False # czy wezel potwierdzil nasz version
+        self._przywitany = threading.Event() # watek sieci dzwoni nim, gdy przywitanie sie skonczy
+
+        # Do pomiaru pingu:
+        self._ping_liczba = None # liczba wyslana w naszym pingu
+        self._ping_start = None # kiedy wyslalismy ping (odczyt stopera)
+        self._dzwonek = threading.Event() # watek sieci dzwoni nim, gdy przyjdzie pong na nasz ping
+
+    @property
+    def aktywne(self):
+        """Czy polaczenie trwa i jestesmy przywitani"""
+        return self.stan == "gotowe"
+
+    #  wolane z watku glownego (polecenia)
+
+    def polacz(self):
+        """Zleca petli polaczenie i przywitanie, i czeka, az sie skonczy"""
+
+        rodzina, _, _, _, adres_ip = socket.getaddrinfo(self.adres, self.port, type=socket.SOCK_STREAM)[0]
+
+        # samo laczenie robi watek sieci
+        self.petla.zlec(self._zacznij, rodzina, adres_ip)
+
+        if not self._przywitany.wait(LIMIT_PRZYWITANIA):
+            self.petla.zlec(self._zamknij).wait(2) # za dlugo - zamykamy
+            raise TimeoutError(f"brak przywitania w ciagu {LIMIT_PRZYWITANIA} s")
+
+
+        if not self.aktywne:
+            raise ConnectionError(self.blad)
+
+    def rozlacz(self):
+        """Zamyka polaczenie"""
+        zrobione = self.petla.zlec(self._zamknij)
+        zrobione.wait(2) 
+
+    def wyslij_ping(self):
+        """Zleca wyslanie pingu i czeka na pong """
+
+        self._dzwonek.clear() 
+        self.petla.zlec(self._zacznij_ping, random.getrandbits(64)) 
+
+        zadzwonil = self._dzwonek.wait(LIMIT_PINGU) # glowny watek sie zatrymuje i czeka na dzwonek
+
+        if zadzwonil and self.aktywne:
+            return self.ostatni_ping
+
+        log.warning(f"brak pong od {self.adres} w ciagu {LIMIT_PINGU} s")
+        return None # pong nie przyszedl albo polaczenie sie zerwalo
+
+    #  wolane przez petle zdarzen 
+
+    def mozna_czytac(self):
+        """Wola ja petla zdarzen, gdy w gniezdzie pojawily sie bajty"""
+        try:
+            dane = self.gniazdo.recv(65536) 
+            if not dane: 
+                raise ConnectionError("wezel zamknal polaczenie")
+            self.bufor += dane # dokladamy na koniec bufora
+            # wycinamy z bufora wszystkie CALE wiadomosci
+            for nazwa, tresc in wytnij_wiadomosci(self.bufor):
+                log.debug(f"odebrano od wezla: {nazwa} ({24 + len(tresc)} B)") # 24 B to naglowek
+                self._obsluz(nazwa, tresc)
+        except BlockingIOError:
+            return 
+        except (OSError, ValueError) as blad: 
+            self._zakoncz(blad)
+
+    def mozna_pisac(self):
+        """Wola ja petla zdarzen, gdy mozna pisac do gniazda"""
+
+        if self.stan == "laczenie":
+            kod = self.gniazdo.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) # 0 = udalo sie
+            if kod != 0: 
+                self._zakoncz(blad_sieci(kod))
+                return
+            log.debug(f"polaczenie TCP z {self.adres}:{self.port} otwarte")
+            self.stan = "witanie"
+            self._wyslij(zbuduj_version(self.ip, self.port)) # pierwsza wiadomosc: nasz version
+            return
+
+        self._wypchnij()
+
+    #  wewnetrzne (watek sieci)
+
+    def _zacznij(self, rodzina, adres_ip):
+        """Otwiera nieblokujace gniazdo i zaczyna laczenie"""
+        self.ip = adres_ip[0] 
+        try:
+            self.gniazdo = socket.socket(rodzina, socket.SOCK_STREAM) 
+            self.gniazdo.setblocking(False) 
+            kod = self.gniazdo.connect_ex(adres_ip) # zaczyna laczenie i od razu wraca
+            if kod not in LACZENIE_TRWA:
+                raise blad_sieci(kod) 
+        except OSError as blad:
+            self._zakoncz(blad)
+            return
+
+        self.stan = "laczenie"
+        self.petla.pilnuj(self) 
+        self.petla.chce_pisac(self, True) 
+
+    def _obsluz(self, nazwa, tresc):
+        """Reaguje na jedna wiadomosc od wezla"""
+
+        # przywitanie
+        if self.stan == "witanie":
+            if nazwa == "version": # jesli otrzymalismy version
+                self.version = odczytaj_version(tresc)
+                self._wyslij(zbuduj_wiadomosc("verack", b"")) # verack ma pusta tresc
+            elif nazwa == "verack":
+                self._dostalem_verack = True
+            else:
+                log.debug(f"   nieznana wiadomosć '{nazwa}', pomijam")
+
+            if self.version is not None and self._dostalem_verack: # mamy oba = przywitani
+                self.stan = "gotowe"
+                log.info(f"przywitanie z {self.adres}:{self.port} zakonczone "
+                         f"({self.version['nazwa']}, {self.version['wysokosc']} blokow)")
+                self._przywitany.set() # budzimy watek glowny czekajacy w polacz()
+            return
+
+        self.odebrane += 1
+
+        if nazwa == "ping": # odsylamy pong z ta sama liczba
+            self._wyslij(zbuduj_wiadomosc("pong", tresc))
+            self.pingi += 1
+
+        elif nazwa == "pong": # odpowiedz na nasz ping
+            # sprawdzamy, czy to odpowiedz na NASZ ostatni ping
+            if odczytaj_pong(tresc) == self._ping_liczba:
+                self.ostatni_ping = time.perf_counter() - self._ping_start 
+                self._ping_liczba = None 
+                log.debug(f"   pong pasuje do naszego pingu, czas {self.ostatni_ping * 1000:.0f} ms")
+                self._dzwonek.set() 
+            else:
+                log.debug("   pong nie pasuje do naszego pingu")
+        else:
+            log.debug(f"   nieznana wiadomosć '{nazwa}'")
+
+    def _zacznij_ping(self, liczba):
+        """Wysyla nasz ping"""
+        if not self.aktywne: 
+            return
+        self._ping_liczba = liczba 
+        self._ping_start = time.perf_counter() 
+        self._wyslij(zbuduj_ping(liczba))
+
+    def _wyslij(self, bajty):
+        """Wklada wiadomosc do kolejki wysylania i wysyla z niej tyle, ile sie da"""
+        nazwa = bajty[4:16].rstrip(b"\x00").decode() # nazwa wiadomosci z naglowka, do logu
+        self.kolejka += bajty # na koniec kolejki
+        log.debug(f"do kolejki: {nazwa} ({len(bajty)} B)")
+        self._wypchnij()
+
+    def _wypchnij(self):
+        """Wysyla z poczatku kolejki tyle bajtow, ile system przyjmie"""
+        try:
+            wyslano = self.gniazdo.send(self.kolejka) 
+            del self.kolejka[:wyslano] # wyslane wyrzucamy z kolejki
+            log.debug(f"wyslano do wezla {wyslano} B, w kolejce zostalo {len(self.kolejka)} B")
+        except BlockingIOError:
+            pass 
+        except OSError as blad:
+            self._zakoncz(blad)
+            return
+
+        self.petla.chce_pisac(self, len(self.kolejka) > 0)
+
+    def _zamknij(self):
+        """Zamyka polaczenie """
+        if self.stan == "zamkniete":
+            return # juz zamkniete
+        byl_gotowy = self.aktywne # zapamietujemy przed sprzataniem, bo potem stan to "zamkniete"
+        self._sprzatnij()
+        if byl_gotowy:
+            log.info(f"rozlaczono z wezlem: {self.adres}:{self.port}")
+
+    def _zakoncz(self, blad):
+        """Sprzatanie po bledzie albo po tym, jak wezel sie rozlaczyl"""
+        if self.stan == "zamkniete":
+            return
+        byl_gotowy = self.aktywne
+        self.blad = blad 
+        self._sprzatnij()
+        if byl_gotowy: # rozlaczenie w trakcie rozmowy
+            log.warning(f"wezel {self.adres} zakonczyl polaczenie: {blad}")
+        else: # nieudane laczenie
+            log.debug(f"nie udalo sie polaczyc/przywitac z {self.adres}: {blad}")
+
+    def _sprzatnij(self):
+        """Wspolna czesc zamykania"""
+        self.stan = "zamkniete"
+        if self.gniazdo is not None: 
+            self.petla.przestan_pilnowac(self) # najpierw wyrejestrowac, potem zamknac
+            self.gniazdo.close()
+        self._przywitany.set() 
+        self._dzwonek.set() 
