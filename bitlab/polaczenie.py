@@ -12,11 +12,12 @@ from .wiadomosci import (
     odczytaj_pong, odczytaj_version,
     wytnij_wiadomosci, zbuduj_ping, zbuduj_version, zbuduj_wiadomosc,
 )
+from .adresy import odczytaj_addr, zbuduj_getaddr
 
 PORT = 8333 # port bitcoina
 LIMIT_PINGU = 10 # ile sekund czekamy na pong od wezla
 LIMIT_PRZYWITANIA = 10 # ile sekund czekamy na polaczenie TCP + version/verack
-
+LIMIT_GETADDR = 10
 LACZENIE_TRWA = (0, errno.EINPROGRESS, errno.EWOULDBLOCK, 10035)
 
 
@@ -59,6 +60,10 @@ class Polaczenie:
         self._ping_liczba = None # liczba wyslana w naszym pingu
         self._ping_start = None # kiedy wyslalismy ping (odczyt stopera)
         self._dzwonek = threading.Event() # watek sieci dzwoni nim, gdy przyjdzie pong na nasz ping
+        self.przy_adresach = None
+        self.adresy_getaddr = []
+        self._czekam_na_addr = False
+        self._addr_dzwonek = threading.Event()
 
     @property
     def aktywne(self):
@@ -103,7 +108,21 @@ class Polaczenie:
         return None # pong nie przyszedl albo polaczenie sie zerwalo
 
     #  wolane przez petle zdarzen 
+    def wyslij_getaddr(self):
+        """Wysyla getaddr, czek na addr, zwraca liste adresow
+        """
+        if not self.aktywne: 
+            return []
+        self._addr_dzwonek.clear()
+        self.petla.zlec(self._zacznij_getaddr)
+        self._addr_dzwonek.wait(LIMIT_GETADDR)
+        self.petla.zlec(self._skoncz_getaddr).wait(2)
 
+        adresy = list(self.adresy_getaddr)
+        if not adresy:
+            log.warning(f"nie ma addr od {self.adres} przez {LIMIT_GETADDR} s")
+        return adresy
+    
     def mozna_czytac(self):
         """Wola ja petla zdarzen, gdy w gniezdzie pojawily sie bajty"""
         try:
@@ -189,8 +208,40 @@ class Polaczenie:
                 self._dzwonek.set() 
             else:
                 log.debug("   pong nie pasuje do naszego pingu")
+        elif nazwa == "addr":
+            self._obsluz_addr(tresc)
         else:
             log.debug(f"   nieznana wiadomosć '{nazwa}'")
+    def _obsluz_addr(self, tresc):
+        """lista adresow innych wezlow """
+        try:
+            adresy = odczytaj_addr(tresc)
+        except ValueError as blad:
+            log.warning(f"uszkodzony addr od {self.adres}: {blad}")
+            return
+        log.debug(f"   addr: {len(adresy)} adresow")
+
+        if self.przy_adresach is not None:
+            try:
+                self.przy_adresach(adresy)
+            except Exception:
+                log.exception("blad w przy_adresach")
+
+        if self._czekam_na_addr:
+            self.adresy_getaddr += adresy
+            if len(adresy) > 1:
+                self._addr_dzwonek.set()
+
+    def _zacznij_getaddr(self):
+        """Wysyla getaddr"""
+        if not self.aktywne:
+            return
+        self.adresy_getaddr = []
+        self._czekam_na_addr = True
+        self._wyslij(zbuduj_getaddr())
+
+    def _skoncz_getaddr(self):
+        self._czekam_na_addr = False
 
     def _zacznij_ping(self, liczba):
         """Wysyla nasz ping"""
@@ -250,3 +301,5 @@ class Polaczenie:
             self.gniazdo.close()
         self._przywitany.set() 
         self._dzwonek.set() 
+        self._addr_dzwonek.set()
+

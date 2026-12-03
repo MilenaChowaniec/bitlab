@@ -20,6 +20,11 @@ bitlab # sam shell
 | `status [nr]` | lista połączeń albo szczegóły jednego węzła |
 | `ping [nr]` | wysyła ping i mierzy czas odpowiedzi |
 | `disconnect [nr]` | rozłącza z węzłem |
+| `seeds` | pyta seedy DNS o adresy węzłów, dopisuje do rejestru węzły wpisane na stałe|
+| `getaddr [nr]` | wysyła 'getaddr' do węzła i odbiera 'addr', dopisuje do rejestru poznane węzły |
+| `peers [ile]` | wypisuje poznane adresy |
+| `crawl [ile]` | łączy się z następnymi węzłami |
+| `stats` | wyświetla podsumowanie dotyczące rejestru |
 | `loglevel [poziom]` | pokazuje albo zmienia poziom logów na ekranie (`debug`, `info`, `warning`, `error`) |
 | `help` | pomoc |
 | `exit` | wyjście |
