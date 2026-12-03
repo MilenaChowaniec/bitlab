@@ -17,7 +17,7 @@ from bitlab.petla import PetlaZdarzen
 from bitlab.polaczenie import Polaczenie
 from bitlab.wiadomosci import zbuduj_wiadomosc
 
-from .udawany_wezel import LICZBA_PINGU_WEZLA, UdawanyWezel, czekaj_az
+from .udawany_wezel import LICZBA_PINGU_WEZLA, UdawanyWezel, czekaj_az, wspolna_petla
 
 
 def setUpModule():
@@ -28,9 +28,7 @@ class TestPolaczenie(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # Jedna petla zdarzen na wszystkie testy 
-        cls.petla = PetlaZdarzen()
-        cls.petla.start()
+        cls.petla = wspolna_petla()
 
     def setUp(self):
         self.wezly = []     

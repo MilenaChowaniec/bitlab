@@ -3,18 +3,22 @@
 import sys   
 import time 
 
+from collections import Counter
 from . import logi                             
 from .logi import log                          
 from .petla import PetlaZdarzen                
-from .polaczenie import LIMIT_PINGU, PORT, Polaczenie  
+from .polaczenie import LIMIT_GETADDR, LIMIT_PINGU, PORT, Polaczenie  
 from .wiadomosci import opisz_uslugi           
-
+from .wezly import WATKI_CRAWL, RejestrAdresow, odkryj_wezly, szukaj_rekurencyjnie, szukaj_wezlow
 # wszystkie polaczenia: numer -> Polaczenie
 polaczenia = {}
 nastepny_numer = 1 # numer, ktory dostanie kolejne polaczenie
 
 petla = PetlaZdarzen()
 
+rejestr = RejestrAdresow()
+odpytane = set()
+programy = Counter()
 
 def usun_zerwane():
     """Wyrzuca z listy polaczenia, ktore sie zakonczyly """
@@ -87,8 +91,11 @@ def polecenie_connect(argumenty):
 
     print(f"laczenie z wezlem: {adres}:{port} ... ")
     nowe = Polaczenie(adres, port, petla) # tworzenie obiektu Polaczenie, ktore zawiera wszystkie dane, w razie nieudanego polaczenia
-
+   # kazdy addr od tego wezla (nie tylko odpowiedz na getaddr) trafia do rejestru
+    nowe.przy_adresach = lambda adresy: rejestr.dodaj_wiele(adresy, zrodlo=f"addr:{adres}:{port}")
+   
     try:
+         
         # polacz() czeka, az skonczy sie przywitanie (version/verack) albo minie limit czasu
         nowe.polacz()
     except (OSError, ValueError) as blad:
@@ -100,7 +107,7 @@ def polecenie_connect(argumenty):
     polaczenia[numer] = nowe # dopisujemy do listy polaczen
     print(f"--- polaczenie nr {numer}, version wezla:")
     wypisz_version(nowe.version) # dane, ktore wezel przyslal o sobie przy przywitaniu
-
+    rejestr.dodaj(nowe.ip, port, uslugi=nowe.version["uslugi"], zrodlo="version")
 
 def polecenie_status(argumenty):
     if not argumenty: # bez numeru: lista wszystkich polaczen
@@ -153,6 +160,107 @@ def polecenie_ping(argumenty):
     else: # polaczenie dziala, ale wezel nie odpowiedzial na czas
         print(f"brak odpowiedzi w ciagu {LIMIT_PINGU} sekund")
 
+def polecenie_seeds(argumenty):
+    przed = len(rejestr)
+    print("pytam seedy DNS i dopisuje liste wezlow wpisanych na stale")
+    odkryj_wezly(rejestr)
+    print(f"nowych adresow: {len(rejestr) - przed}, wszystkie adresy razem w rejestrze: {len(rejestr)} (lista: peers)")
+
+
+def polecenie_getaddr(argumenty):
+    polaczenie = wybierz_polaczenie(argumenty)
+    if polaczenie is None:
+        return
+
+    przed = len(rejestr)
+    print(f"wyslano getaddr do {polaczenie.adres}, czekam na addr")
+    adresy = polaczenie.wyslij_getaddr()
+
+    if adresy:
+        print(f"addr odebrany: {len(adresy)} adresow, nowych w rejestrze: {len(rejestr) - przed}"
+              f" (razem {len(rejestr)}, lista: peers)")
+    elif not polaczenie.aktywne:
+        print("polaczenie zostalo zerwane przed addr")
+    else:
+        print(f"brak addr przez {LIMIT_GETADDR} sekund "
+              "(wezel odpowiada na getaddr tylko raz na polaczenie. Przetestuj inny wezel)")
+
+
+def polecenie_peers(argumenty):
+    ile = 20
+    if argumenty:
+        if not argumenty[0].isdigit() or int(argumenty[0]) == 0:
+            print("Popraw polecenie. Jak poprawnie uzyc: peers [ile]")
+            return
+        ile = int(argumenty[0])
+
+    if not len(rejestr):
+        print("Pusty rejestr adresow")
+        return
+
+    print(f"poznane adresy: {len(rejestr)}, najnowsze {min(ile, len(rejestr))}:")
+    for nr, w in enumerate(rejestr.wszystkie()[:ile], 1):
+        czas = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(w["czas"]))
+        print(f" {nr:>3}  {w['ip']:<40} {w['port']:<6} {czas}  uslugi: {w['uslugi']:<5} {w['zrodlo']}")
+    print("polaczenie z adresem z listy: connect <ip> [port]")
+
+def polecenie_crawl(argumenty):
+    
+    ile, rundy = 10, 1
+    try:
+        if len(argumenty) > 2:
+            raise ValueError
+        if argumenty:
+            ile = int(argumenty[0])
+        if len(argumenty) == 2:
+            rundy = int(argumenty[1])
+        if ile < 1 or rundy < 1:
+            raise ValueError
+    except ValueError:
+        print("popraw polecenie, poprawne uzycie: crawl [ile] [rundy]")
+        return
+    if not len(rejestr):
+        print("rejestr jest pusty (trzeba wpisac seeds)")
+        return
+
+    def pokaz(w): 
+        if w["blad"] is None:
+            print(f"  {w['ip']}:{w['port']}  {w['program']}  adresow: {w['adresy']}")
+        else:
+            print(f"  {w['ip']}:{w['port']}  brak polaczenia ({w['blad'][:60]})")
+
+    przed = len(rejestr)
+    print(f"odpytuje do {ile} wezlow z rejestru (po {WATKI_CRAWL} naraz)")
+    wyniki = szukaj_rekurencyjnie(rejestr, petla, odpytane, ile, rundy, pokaz)
+    
+    if not wyniki:
+        print("nie ma juz nieodpytanych adresow IPv4 (nalezy wpisac seeds albo getaddr)")
+        return
+    odpowiedzialo = [w for w in wyniki if w["blad"] is None]
+    programy.update(w["program"] for w in odpowiedzialo)
+    print(f"odpowiedzialo {len(odpowiedzialo)} z {len(wyniki)}, nowych adresow w rejestrze: "
+          f"{len(rejestr) - przed} (razem {len(rejestr)}, podsumowanie: stats)")
+
+
+def polecenie_stats(argumenty):
+    if not len(rejestr):
+        print("rejestr jest pusty (nalezy wpisac seeds albo getaddr)")
+        return
+
+    st = rejestr.statystyki()
+    print(f"adresow w rejestrze: {st['wszystkie']} (IPv4: {st['ipv4']}, IPv6: {st['ipv6']})")
+    print(f"  z calym lancuchem blokow (NETWORK): {st['pelne']}")
+    print(f"  przyciete, tylko ostatnie bloki: {st['ograniczone']}")
+    print(f"  z SegWit: {st['segwit']}")
+    print("  (uslugi adresow z DNS i listy stalej sa tylko zalozone, nie sprawdzone)")
+    print("  zrodlo ostatniej wiadomosci o adresie:")
+    for zrodlo, ile in sorted(st["zrodla"].items(), key=lambda para: -para[1]):
+        print(f"    {zrodlo:<8} {ile}")
+
+    if programy:
+        print(f"  programy wezli (z version, {sum(programy.values())} wezlow odpytanych przez crawl):")
+        for nazwa, ile in programy.most_common(5):
+            print(f"    {nazwa:<28} {ile}")
 
 def polecenie_disconnect(argumenty):
     polaczenie = wybierz_polaczenie(argumenty) # numer z argumentu albo jedyne polaczenie
@@ -186,6 +294,11 @@ def polecenie_help(argumenty):
     print("     connect <adres> [port]  polacz sie z wezlem Bitcoina (mozna z kilkoma naraz)")
     print("     status [nr]             lista polaczen albo dane jednego wezla")
     print("     ping [nr]               sprawdz, czy wezel odpowiada, i zmierz czas odpowiedzi")
+    print("     seeds                   zapytaj seedy DNS i dopisz liste stala do rejestru adresow")
+    print("     getaddr [nr]            popros wezel o adresy innych wezlow (addr)")
+    print("     peers [ile]             pokaz poznane adresy (domyslnie 20 najswiezszych)")
+    print("     crawl [ile] [rundy]     odpytaj wezly z rejestru o ich adresy")
+    print("     stats                   podsumowanie rejestru adresow")
     print("     disconnect [nr]         rozlacz sie z wezlem")
     print("                             [nr] mozna pominac, gdy jest tylko jedno polaczenie")
     print("     loglevel [poziom]       pokaz albo zmień poziom logów na ekranie")
@@ -197,6 +310,11 @@ POLECENIA = {
     "connect": polecenie_connect,
     "status": polecenie_status,
     "ping": polecenie_ping,
+    "seeds": polecenie_seeds,
+    "getaddr": polecenie_getaddr,
+    "peers": polecenie_peers,
+    "crawl": polecenie_crawl,
+    "stats": polecenie_stats,
     "disconnect": polecenie_disconnect,
     "loglevel": polecenie_loglevel,
     "help": polecenie_help,
