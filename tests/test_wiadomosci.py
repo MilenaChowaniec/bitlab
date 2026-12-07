@@ -2,10 +2,11 @@ import struct
 import unittest
 
 from bitlab.wiadomosci import (
-    MAGIC, odczytaj_adres_sieciowy, odczytaj_naglowek, odczytaj_pong, odczytaj_varint,
-    odczytaj_varstr, odczytaj_version, opisz_uslugi, podwojny_sha256, sprawdz_sume,
-    wytnij_wiadomosci, zbuduj_adres_sieciowy, zbuduj_ping, zbuduj_varint, zbuduj_varstr,
-    zbuduj_version, zbuduj_wiadomosc,
+    MAGIC, odczytaj_adres_sieciowy, odczytaj_headers, odczytaj_naglowek, odczytaj_pong,
+    odczytaj_varint, odczytaj_varstr, odczytaj_version, odczytaj_wektory_inventories,
+    opisz_uslugi, podwojny_sha256, sprawdz_sume, wytnij_wiadomosci, zbuduj_adres_sieciowy,
+    zbuduj_getblocks, zbuduj_getdata, zbuduj_getheaders, zbuduj_inv, zbuduj_ping,
+    zbuduj_varint, zbuduj_varstr, zbuduj_version, zbuduj_wiadomosc,
 )
 
 
@@ -197,6 +198,59 @@ class TestPing(unittest.TestCase):
         self.assertEqual(w[:4], MAGIC)
         self.assertEqual(odczytaj_naglowek(w[:24])[0], "ping")
         self.assertEqual(odczytaj_pong(w[24:]), 0x1122334455667788)  # pong ma te sama tresc
+
+
+class TestInventory(unittest.TestCase):
+
+    HASH1 = "00" * 32
+    HASH2 = "11" * 32
+
+    def test_inv_i_getdata_tam_i_z_powrotem(self):
+        wektory = [{"typ": "block", "hash": self.HASH1}, {"typ": "tx", "hash": self.HASH2}]
+        inv = zbuduj_inv(wektory)
+        getdata = zbuduj_getdata(wektory)
+
+        self.assertEqual(odczytaj_naglowek(inv[:24])[0], "inv")
+        self.assertEqual(odczytaj_naglowek(getdata[:24])[0], "getdata")
+        wpisy = odczytaj_wektory_inventories(inv[24:])
+        self.assertEqual([w["typ_nazwa"] for w in wpisy], ["block", "tx"])
+        self.assertEqual([w["hash"] for w in wpisy], [self.HASH1, self.HASH2])
+
+    def test_bledny_hash(self):
+        with self.assertRaises(ValueError):
+            zbuduj_inv([{"typ": "block", "hash": "xyz"}])
+
+
+class TestGetBlocksGetHeaders(unittest.TestCase):
+
+    def test_getblocks_i_getheaders(self):
+        loc = "aa" * 32
+        stop = "bb" * 32
+        gb = zbuduj_getblocks([loc], stop)
+        gh = zbuduj_getheaders([loc], stop)
+        self.assertEqual(odczytaj_naglowek(gb[:24])[0], "getblocks")
+        self.assertEqual(odczytaj_naglowek(gh[:24])[0], "getheaders")
+
+    def test_headers_odczyt(self):
+        header = (
+            struct.pack("<i", 2)
+            + bytes.fromhex("11" * 32)[::-1]
+            + bytes.fromhex("22" * 32)[::-1]
+            + struct.pack("<I", 1_700_000_000)
+            + struct.pack("<I", 0x1d00ffff)
+            + struct.pack("<I", 123)
+        )
+        tresc = b"\x01" + header + b"\x00"
+        wpisy = odczytaj_headers(tresc)
+        self.assertEqual(len(wpisy), 1)
+        self.assertEqual(wpisy[0]["wersja"], 2)
+        self.assertEqual(wpisy[0]["prev_hash"], "11" * 32)
+        self.assertEqual(wpisy[0]["merkle_root"], "22" * 32)
+
+    def test_headers_wymaga_tx_count_zero(self):
+        header = bytes(80)
+        with self.assertRaises(ValueError):
+            odczytaj_headers(b"\x01" + header + b"\x01")
 
 
 if __name__ == "__main__":

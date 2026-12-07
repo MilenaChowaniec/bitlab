@@ -8,7 +8,7 @@ from . import logi
 from .logi import log                          
 from .petla import PetlaZdarzen                
 from .polaczenie import LIMIT_GETADDR, LIMIT_PINGU, PORT, Polaczenie  
-from .wiadomosci import opisz_uslugi           
+from .wiadomosci import TYP_INVENTORY, opisz_uslugi           
 from .wezly import WATKI_CRAWL, RejestrAdresow, odkryj_wezly, szukaj_rekurencyjnie, szukaj_wezlow
 # wszystkie polaczenia: numer -> Polaczenie
 polaczenia = {}
@@ -262,6 +262,106 @@ def polecenie_stats(argumenty):
         for nazwa, ile in programy.most_common(5):
             print(f"    {nazwa:<28} {ile}")
 
+
+def _czy_hash(hash_hex):
+    if len(hash_hex) != 64:
+        return False
+    try:
+        bytes.fromhex(hash_hex)
+    except ValueError:
+        return False
+    return True
+
+
+def polecenie_inv(argumenty):
+    if argumenty:
+        print("popraw polecenie, poprawne uzycie: inv")
+        return
+    polaczenie = wybierz_polaczenie([])
+    if polaczenie is None:
+        return
+    wektory = polaczenie.ostatnie_inventory
+    if not wektory:
+        print("brak odebranej wiadomosci inv/getdata na tym polaczeniu")
+        return
+    print(f"ostatnie inventory: {len(wektory)} pozycji")
+    for i, wektor in enumerate(wektory[:20], 1):
+        print(f" {i:>3}  {wektor['typ_nazwa']:<7} {wektor['hash']}")
+    if len(wektory) > 20:
+        print(f" ... i jeszcze {len(wektory) - 20}")
+
+
+def polecenie_getdata(argumenty):
+    if not (1 <= len(argumenty) <= 2):
+        print("popraw polecenie, poprawne uzycie: getdata <hash> [typ]")
+        return
+    polaczenie = wybierz_polaczenie([])
+    if polaczenie is None:
+        return
+
+    hash_hex = argumenty[0].lower()
+    if not _czy_hash(hash_hex):
+        print("hash musi miec 64 znaki hex")
+        return
+
+    typ = argumenty[1].lower() if len(argumenty) == 2 else "block"
+    if typ not in TYP_INVENTORY:
+        print(f"nieznany typ: {typ} (dostepne: {', '.join(TYP_INVENTORY)})")
+        return
+
+    ok = polaczenie.wyslij_getdata([{"typ": typ, "hash": hash_hex}])
+    if not ok:
+        print("polaczenie nie jest aktywne")
+        return
+    print(f"wyslano getdata: typ={typ}, hash={hash_hex}")
+
+
+def polecenie_getblocks(argumenty):
+    if not (1 <= len(argumenty) <= 2):
+        print("popraw polecenie, poprawne uzycie: getblocks <hash_locator> [hash_stop]")
+        return
+    polaczenie = wybierz_polaczenie([])
+    if polaczenie is None:
+        return
+
+    locator = argumenty[0].lower()
+    stop = argumenty[1].lower() if len(argumenty) == 2 else "0" * 64
+    if not _czy_hash(locator) or not _czy_hash(stop):
+        print("hash_locator i hash_stop musza miec po 64 znaki hex")
+        return
+
+    ok = polaczenie.wyslij_getblocks([locator], stop)
+    if not ok:
+        print("polaczenie nie jest aktywne")
+        return
+    print("wyslano getblocks")
+
+
+def polecenie_getheaders(argumenty):
+    if not (1 <= len(argumenty) <= 2):
+        print("popraw polecenie, poprawne uzycie: getheaders <hash_locator> [hash_stop]")
+        return
+    polaczenie = wybierz_polaczenie([])
+    if polaczenie is None:
+        return
+
+    locator = argumenty[0].lower()
+    stop = argumenty[1].lower() if len(argumenty) == 2 else "0" * 64
+    if not _czy_hash(locator) or not _czy_hash(stop):
+        print("hash_locator i hash_stop musza miec po 64 znaki hex")
+        return
+
+    print("wyslano getheaders, czekam na odpowiedz...")
+    naglowki = polaczenie.pobierz_headers([locator], stop)
+    if not naglowki:
+        print("brak wiadomosci headers")
+        return
+    print(f"odebrano headers: {len(naglowki)}")
+    for i, naglowek in enumerate(naglowki[:10], 1):
+        print(f" {i:>3}  {naglowek['hash']}  czas={naglowek['czas']} nonce={naglowek['nonce']}")
+    if len(naglowki) > 10:
+        print(f" ... i jeszcze {len(naglowki) - 10}")
+
 def polecenie_disconnect(argumenty):
     polaczenie = wybierz_polaczenie(argumenty) # numer z argumentu albo jedyne polaczenie
     if polaczenie is None:
@@ -299,6 +399,10 @@ def polecenie_help(argumenty):
     print("     peers [ile]             pokaz poznane adresy (domyslnie 20 najswiezszych)")
     print("     crawl [ile] [rundy]     odpytaj wezly z rejestru o ich adresy")
     print("     stats                   podsumowanie rejestru adresow")
+    print("     inv                     pokaz ostatnie inventory (inv/getdata)")
+    print("     getdata <hash> [typ]    popros o obiekt (domyslnie block, mozna tx)")
+    print("     getblocks <loc> [stop]  popros o inventory blokow")
+    print("     getheaders <loc> [stop] popros o naglowki blokow")
     print("     disconnect [nr]         rozlacz sie z wezlem")
     print("                             [nr] mozna pominac, gdy jest tylko jedno polaczenie")
     print("     loglevel [poziom]       pokaz albo zmień poziom logów na ekranie")
@@ -315,6 +419,10 @@ POLECENIA = {
     "peers": polecenie_peers,
     "crawl": polecenie_crawl,
     "stats": polecenie_stats,
+    "inv": polecenie_inv,
+    "getdata": polecenie_getdata,
+    "getblocks": polecenie_getblocks,
+    "getheaders": polecenie_getheaders,
     "disconnect": polecenie_disconnect,
     "loglevel": polecenie_loglevel,
     "help": polecenie_help,
