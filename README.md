@@ -10,6 +10,7 @@ pip install -e .
 
 ```
 bitlab # sam shell
+py -m bitlab # alternatywnie (np. gdy Scripts nie jest w PATH na Windows)
 ```
 
 ## Polecenia
@@ -23,8 +24,17 @@ bitlab # sam shell
 | `seeds` | pyta seedy DNS o adresy węzłów, dopisuje do rejestru węzły wpisane na stałe|
 | `getaddr [nr]` | wysyła 'getaddr' do węzła i odbiera 'addr', dopisuje do rejestru poznane węzły |
 | `peers [ile]` | wypisuje poznane adresy |
-| `crawl [ile]` | łączy się z następnymi węzłami |
+| `crawl [ile] [rundy]` | odpytuje kolejne węzły z rejestru (rekurencyjnie po rundach) |
 | `stats` | wyświetla podsumowanie dotyczące rejestru |
+| `inv` | pokazuje ostatnie odebrane inventory (`inv/getdata`) |
+| `getdata <hash> [typ]` | prosi o pojedynczy obiekt po hashu (`block` domyślnie, można `tx`) |
+| `getblocks <hash_locator> [hash_stop]` | prosi o `inv` bloków z zakresu |
+| `getheaders <hash_locator> [hash_stop]` | prosi o `headers` z zakresu |
+| `message [tekst]` | wysyła diagnostyczny `message` albo pokazuje ostatni odebrany |
+| `reject <komenda> <kod> <powod>` | wysyła `reject` albo pokazuje ostatni odebrany |
+| `alert [payload_hex] [podpis_hex]` | wysyła `alert` albo pokazuje ostatni odebrany |
+| `tx` | pokazuje metadane ostatniej odebranej transakcji |
+| `block` | pokazuje metadane ostatniego odebranego bloku |
 | `loglevel [poziom]` | pokazuje albo zmienia poziom logów na ekranie (`debug`, `info`, `warning`, `error`) |
 | `help` | pomoc |
 | `exit` | wyjście |
@@ -34,5 +44,5 @@ bitlab # sam shell
 ## Testy
 
 ```
-python -m unittest -v
+py -m unittest -v
 ```
