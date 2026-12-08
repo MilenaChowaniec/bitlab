@@ -15,7 +15,7 @@ from unittest import mock
 from bitlab.logi import log
 from bitlab.petla import PetlaZdarzen
 from bitlab.polaczenie import Polaczenie
-from bitlab.wiadomosci import zbuduj_wiadomosc
+from bitlab.wiadomosci import zbuduj_alert, zbuduj_inv, zbuduj_message, zbuduj_reject, zbuduj_wiadomosc
 
 from .udawany_wezel import LICZBA_PINGU_WEZLA, UdawanyWezel, czekaj_az, wspolna_petla
 
@@ -148,6 +148,61 @@ class TestPolaczenie(unittest.TestCase):
         self.assertTrue(czekaj_az(
             lambda: not self.petla.selector.get_key(p.gniazdo).events & selectors.EVENT_WRITE))
         self.assertTrue(p.aktywne)
+
+    def test_wysyla_getdata_i_getblocks(self):
+        w = self.wezel()
+        p = self.polacz(w)
+        hash_hex = "11" * 32
+        self.assertTrue(p.wyslij_getdata([{"typ": "block", "hash": hash_hex}]))
+        self.assertTrue(p.wyslij_getblocks([hash_hex]))
+        self.assertTrue(czekaj_az(lambda: "getdata" in w.odebrane and "getblocks" in w.odebrane))
+
+    def test_odbiera_i_zapamietuje_inv(self):
+        p = self.polacz(self.wezel())
+        tresc = zbuduj_inv([{"typ": "block", "hash": "22" * 32}])[24:]
+        self.petla.zlec(p._obsluz, "inv", tresc).wait(2)
+        self.assertEqual(len(p.ostatnie_inventory), 1)
+        self.assertEqual(p.ostatnie_inventory[0]["typ_nazwa"], "block")
+        self.assertEqual(p.ostatnie_inventory[0]["hash"], "22" * 32)
+
+    def test_wysyla_message_reject_alert(self):
+        w = self.wezel()
+        p = self.polacz(w)
+        self.assertTrue(p.wyslij_message("hej"))
+        self.assertTrue(p.wyslij_reject("block", 16, "zly"))
+        self.assertTrue(p.wyslij_alert(b"aa", b"bb"))
+        self.assertTrue(czekaj_az(lambda: "message" in w.odebrane and "reject" in w.odebrane and "alert" in w.odebrane))
+
+    def test_odbiera_i_zapamietuje_message_reject_alert(self):
+        p = self.polacz(self.wezel())
+        self.petla.zlec(p._obsluz, "message", zbuduj_message("diagnostyka")[24:]).wait(2)
+        self.petla.zlec(p._obsluz, "reject", zbuduj_reject("tx", 1, "powod")[24:]).wait(2)
+        self.petla.zlec(p._obsluz, "alert", zbuduj_alert(b"abc", b"sig")[24:]).wait(2)
+
+        self.assertEqual(p.ostatnia_message, "diagnostyka")
+        self.assertEqual((p.ostatni_reject["komenda"], p.ostatni_reject["kod"]), ("tx", 1))
+        self.assertEqual(p.ostatni_alert, {"payload": b"abc", "podpis": b"sig"})
+
+    def test_odbiera_i_zapamietuje_tx_i_block(self):
+        p = self.polacz(self.wezel())
+        tx = (
+            b"\x01\x00\x00\x00\x01" + bytes(32) + b"\xff\xff\xff\xff\x00\xff\xff\xff\xff"
+            + b"\x01\x00\xf2\x05\x2a\x01\x00\x00\x00\x00\x00\x00\x00"
+        )
+        tx = (
+            b"\x01\x00\x00\x00\x01" + bytes(32) + b"\xff\xff\xff\xff\x00\xff\xff\xff\xff"
+            + b"\x01" + b"\x00\xf2\x05\x2a\x01\x00\x00\x00" + b"\x00" + b"\x00\x00\x00\x00"
+        )
+        block = (
+            b"\x02\x00\x00\x00" + bytes.fromhex("11" * 32)[::-1] + bytes.fromhex("22" * 32)[::-1]
+            + b"\x00\xf1\x53\x65\xff\xff\x00\x1d\x7b\x00\x00\x00\x01" + tx
+        )
+        self.petla.zlec(p._obsluz, "tx", tx).wait(2)
+        self.petla.zlec(p._obsluz, "block", block).wait(2)
+        self.assertIsNotNone(p.ostatnia_tx)
+        self.assertEqual(p.ostatnia_tx["wejscia"], 1)
+        self.assertIsNotNone(p.ostatni_block)
+        self.assertEqual(p.ostatni_block["tx_count"], 1)
 
 
 if __name__ == "__main__":

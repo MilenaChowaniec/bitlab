@@ -2,9 +2,12 @@ import struct
 import unittest
 
 from bitlab.wiadomosci import (
-    MAGIC, odczytaj_adres_sieciowy, odczytaj_naglowek, odczytaj_pong, odczytaj_varint,
-    odczytaj_varstr, odczytaj_version, opisz_uslugi, podwojny_sha256, sprawdz_sume,
-    wytnij_wiadomosci, zbuduj_adres_sieciowy, zbuduj_ping, zbuduj_varint, zbuduj_varstr,
+    MAGIC, odczytaj_adres_sieciowy, odczytaj_alert, odczytaj_block, odczytaj_headers,
+    odczytaj_message, odczytaj_naglowek, odczytaj_pong, odczytaj_reject, odczytaj_tx,
+    odczytaj_varint, odczytaj_varstr, odczytaj_version, odczytaj_wektory_inventories,
+    opisz_uslugi, podwojny_sha256, sprawdz_sume, wytnij_wiadomosci, zbuduj_adres_sieciowy,
+    zbuduj_alert, zbuduj_getblocks, zbuduj_getdata, zbuduj_getheaders, zbuduj_inv,
+    zbuduj_message, zbuduj_ping, zbuduj_reject, zbuduj_varint, zbuduj_varstr,
     zbuduj_version, zbuduj_wiadomosc,
 )
 
@@ -197,6 +200,120 @@ class TestPing(unittest.TestCase):
         self.assertEqual(w[:4], MAGIC)
         self.assertEqual(odczytaj_naglowek(w[:24])[0], "ping")
         self.assertEqual(odczytaj_pong(w[24:]), 0x1122334455667788)  # pong ma te sama tresc
+
+
+class TestInventory(unittest.TestCase):
+
+    HASH1 = "00" * 32
+    HASH2 = "11" * 32
+
+    def test_inv_i_getdata_tam_i_z_powrotem(self):
+        wektory = [{"typ": "block", "hash": self.HASH1}, {"typ": "tx", "hash": self.HASH2}]
+        inv = zbuduj_inv(wektory)
+        getdata = zbuduj_getdata(wektory)
+
+        self.assertEqual(odczytaj_naglowek(inv[:24])[0], "inv")
+        self.assertEqual(odczytaj_naglowek(getdata[:24])[0], "getdata")
+        wpisy = odczytaj_wektory_inventories(inv[24:])
+        self.assertEqual([w["typ_nazwa"] for w in wpisy], ["block", "tx"])
+        self.assertEqual([w["hash"] for w in wpisy], [self.HASH1, self.HASH2])
+
+    def test_bledny_hash(self):
+        with self.assertRaises(ValueError):
+            zbuduj_inv([{"typ": "block", "hash": "xyz"}])
+
+
+class TestGetBlocksGetHeaders(unittest.TestCase):
+
+    def test_getblocks_i_getheaders(self):
+        loc = "aa" * 32
+        stop = "bb" * 32
+        gb = zbuduj_getblocks([loc], stop)
+        gh = zbuduj_getheaders([loc], stop)
+        self.assertEqual(odczytaj_naglowek(gb[:24])[0], "getblocks")
+        self.assertEqual(odczytaj_naglowek(gh[:24])[0], "getheaders")
+
+    def test_headers_odczyt(self):
+        header = (
+            struct.pack("<i", 2)
+            + bytes.fromhex("11" * 32)[::-1]
+            + bytes.fromhex("22" * 32)[::-1]
+            + struct.pack("<I", 1_700_000_000)
+            + struct.pack("<I", 0x1d00ffff)
+            + struct.pack("<I", 123)
+        )
+        tresc = b"\x01" + header + b"\x00"
+        wpisy = odczytaj_headers(tresc)
+        self.assertEqual(len(wpisy), 1)
+        self.assertEqual(wpisy[0]["wersja"], 2)
+        self.assertEqual(wpisy[0]["prev_hash"], "11" * 32)
+        self.assertEqual(wpisy[0]["merkle_root"], "22" * 32)
+
+    def test_headers_wymaga_tx_count_zero(self):
+        header = bytes(80)
+        with self.assertRaises(ValueError):
+            odczytaj_headers(b"\x01" + header + b"\x01")
+
+
+def minimal_tx_bytes():
+    return (
+        struct.pack("<I", 1)
+        + b"\x01"
+        + bytes(32)
+        + struct.pack("<I", 0xFFFFFFFF)
+        + b"\x00"
+        + struct.pack("<I", 0xFFFFFFFF)
+        + b"\x01"
+        + struct.pack("<Q", 50_000_000_000)
+        + b"\x00"
+        + struct.pack("<I", 0)
+    )
+
+
+def minimal_block_bytes(tx_bytes):
+    naglowek = (
+        struct.pack("<i", 2)
+        + bytes.fromhex("11" * 32)[::-1]
+        + bytes.fromhex("22" * 32)[::-1]
+        + struct.pack("<I", 1_700_000_000)
+        + struct.pack("<I", 0x1d00ffff)
+        + struct.pack("<I", 123)
+    )
+    return naglowek + b"\x01" + tx_bytes
+
+
+class TestEtap2Wiadomosci(unittest.TestCase):
+
+    def test_message_tam_i_z_powrotem(self):
+        w = zbuduj_message("diagnostyka")
+        self.assertEqual(odczytaj_naglowek(w[:24])[0], "message")
+        self.assertEqual(odczytaj_message(w[24:]), "diagnostyka")
+
+    def test_reject_tam_i_z_powrotem(self):
+        w = zbuduj_reject("block", 16, "zly blok", bytes.fromhex("aa" * 32))
+        self.assertEqual(odczytaj_naglowek(w[:24])[0], "reject")
+        r = odczytaj_reject(w[24:])
+        self.assertEqual((r["komenda"], r["kod"], r["powod"]), ("block", 16, "zly blok"))
+        self.assertEqual(r["dane"], bytes.fromhex("aa" * 32))
+
+    def test_alert_tam_i_z_powrotem(self):
+        w = zbuduj_alert(b"abc", b"sig")
+        self.assertEqual(odczytaj_naglowek(w[:24])[0], "alert")
+        a = odczytaj_alert(w[24:])
+        self.assertEqual(a, {"payload": b"abc", "podpis": b"sig"})
+
+    def test_tx_parser(self):
+        tx = odczytaj_tx(minimal_tx_bytes())
+        self.assertEqual(tx["wersja"], 1)
+        self.assertEqual((tx["wejscia"], tx["wyjscia"]), (1, 1))
+        self.assertEqual(tx["rozmiar"], len(minimal_tx_bytes()))
+
+    def test_block_parser(self):
+        tx = minimal_tx_bytes()
+        blok = odczytaj_block(minimal_block_bytes(tx))
+        self.assertEqual(blok["tx_count"], 1)
+        self.assertEqual(blok["tx_hashes"], [podwojny_sha256(tx)[::-1].hex()])
+        self.assertEqual(blok["prev_hash"], "11" * 32)
 
 
 if __name__ == "__main__":
