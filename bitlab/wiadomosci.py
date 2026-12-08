@@ -280,3 +280,134 @@ def odczytaj_headers(tresc):
     if poz != len(tresc):
         raise ValueError("smieciowe bajty na koncu headers")
     return naglowki
+
+
+def zbuduj_message(tekst):
+    if isinstance(tekst, str):
+        tekst = tekst.encode("utf-8")
+    return zbuduj_wiadomosc("message", zbuduj_varstr(tekst))
+
+
+def odczytaj_message(tresc):
+    tekst, poz = odczytaj_varstr(tresc, 0)
+    if poz != len(tresc):
+        raise ValueError("smieciowe bajty na koncu message")
+    return tekst.decode("utf-8", errors="replace")
+
+
+def zbuduj_reject(nazwa_komendy, kod, powod, dane=b""):
+    if isinstance(nazwa_komendy, str):
+        nazwa_komendy = nazwa_komendy.encode("ascii")
+    if isinstance(powod, str):
+        powod = powod.encode("utf-8")
+    tresc = zbuduj_varstr(nazwa_komendy)
+    tresc += bytes([int(kod) & 0xFF])
+    tresc += zbuduj_varstr(powod)
+    tresc += dane
+    return zbuduj_wiadomosc("reject", tresc)
+
+
+def odczytaj_reject(tresc):
+    komenda, poz = odczytaj_varstr(tresc, 0)
+    if poz >= len(tresc):
+        raise ValueError("za malo bajtow na kod reject")
+    kod = tresc[poz]
+    powod, poz = odczytaj_varstr(tresc, poz + 1)
+    dane = tresc[poz:]
+    return {
+        "komenda": komenda.decode("ascii", errors="replace"),
+        "kod": kod,
+        "powod": powod.decode("utf-8", errors="replace"),
+        "dane": dane,
+    }
+
+
+def zbuduj_alert(payload=b"", podpis=b""):
+    tresc = zbuduj_varstr(payload) + zbuduj_varstr(podpis)
+    return zbuduj_wiadomosc("alert", tresc)
+
+
+def odczytaj_alert(tresc):
+    payload, poz = odczytaj_varstr(tresc, 0)
+    podpis, poz = odczytaj_varstr(tresc, poz)
+    if poz != len(tresc):
+        raise ValueError("smieciowe bajty na koncu alert")
+    return {
+        "payload": payload,
+        "podpis": podpis,
+    }
+
+
+def _przeskocz_tx(dane, poz):
+    start = poz
+    if poz + 4 > len(dane):
+        raise ValueError("za malo bajtow na wersje tx")
+    poz += 4
+
+    wejscia, poz = odczytaj_varint(dane, poz)
+    for _ in range(wejscia):
+        if poz + 36 > len(dane):
+            raise ValueError("za malo bajtow na wejscie tx")
+        poz += 36
+        dl_skryptu, poz = odczytaj_varint(dane, poz)
+        if poz + dl_skryptu + 4 > len(dane):
+            raise ValueError("za malo bajtow na skrypt/signature tx")
+        poz += dl_skryptu + 4
+
+    wyjscia, poz = odczytaj_varint(dane, poz)
+    for _ in range(wyjscia):
+        if poz + 8 > len(dane):
+            raise ValueError("za malo bajtow na wartosc wyjscia tx")
+        poz += 8
+        dl_skryptu, poz = odczytaj_varint(dane, poz)
+        if poz + dl_skryptu > len(dane):
+            raise ValueError("za malo bajtow na scriptPubKey")
+        poz += dl_skryptu
+
+    if poz + 4 > len(dane):
+        raise ValueError("za malo bajtow na lock_time tx")
+    poz += 4
+    return poz, dane[start:poz]
+
+
+def odczytaj_tx(tresc):
+    koniec, tx_bajty = _przeskocz_tx(tresc, 0)
+    if koniec != len(tresc):
+        raise ValueError("smieciowe bajty na koncu tx")
+    wejscia, poz2 = odczytaj_varint(tresc, 4)
+    for _ in range(wejscia):
+        poz2 += 36
+        dl, poz2 = odczytaj_varint(tresc, poz2)
+        poz2 += dl + 4
+    wyjscia, _ = odczytaj_varint(tresc, poz2)
+    return {
+        "hash": _hash_le_na_hex(podwojny_sha256(tx_bajty)),
+        "wersja": struct.unpack("<i", tresc[0:4])[0],
+        "wejscia": wejscia,
+        "wyjscia": wyjscia,
+        "rozmiar": len(tresc),
+    }
+
+
+def odczytaj_block(tresc):
+    if len(tresc) < 81:
+        raise ValueError("za malo bajtow na block")
+    naglowek = tresc[:80]
+    tx_count, poz = odczytaj_varint(tresc, 80)
+    txs = []
+    for _ in range(tx_count):
+        poz, tx_bajty = _przeskocz_tx(tresc, poz)
+        txs.append(_hash_le_na_hex(podwojny_sha256(tx_bajty)))
+    if poz != len(tresc):
+        raise ValueError("smieciowe bajty na koncu block")
+    return {
+        "hash": _hash_le_na_hex(podwojny_sha256(naglowek)),
+        "prev_hash": _hash_le_na_hex(naglowek[4:36]),
+        "merkle_root": _hash_le_na_hex(naglowek[36:68]),
+        "czas": struct.unpack("<I", naglowek[68:72])[0],
+        "bits": struct.unpack("<I", naglowek[72:76])[0],
+        "nonce": struct.unpack("<I", naglowek[76:80])[0],
+        "tx_count": tx_count,
+        "tx_hashes": txs,
+        "rozmiar": len(tresc),
+    }
