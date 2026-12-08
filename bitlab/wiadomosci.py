@@ -6,10 +6,34 @@ import time
 
 MAGIC = bytes.fromhex("f9beb4d9") # znak bitcoin
 
+TYP_INVENTORY = {
+    "error": 0,
+    "tx": 1,
+    "block": 2,
+}
+
+TYP_INVENTORY_NAZWA = {wartosc: nazwa for nazwa, wartosc in TYP_INVENTORY.items()}
+
 
 def podwojny_sha256(dane):
     """Liczy SHA-256 dwa razy. Bitcoin uzywa tego do sum kontrolnych."""
     return hashlib.sha256(hashlib.sha256(dane).digest()).digest()
+
+
+def _hex_hash_na_le(hash_hex):
+    if len(hash_hex) != 64:
+        raise ValueError("hash musi miec 64 znaki hex")
+    try:
+        dane = bytes.fromhex(hash_hex)
+    except ValueError as blad:
+        raise ValueError("hash nie jest poprawnym hex") from blad
+    return dane[::-1]
+
+
+def _hash_le_na_hex(hash_le):
+    if len(hash_le) != 32:
+        raise ValueError("hash musi miec 32 bajty")
+    return hash_le[::-1].hex()
 
 
 def zbuduj_wiadomosc(nazwa, tresc):
@@ -168,3 +192,91 @@ def zbuduj_ping(liczba):
 def odczytaj_pong(tresc):
     """Odczytuje liczbe z wiadomosci pong"""
     return struct.unpack("<Q", tresc)[0]
+
+
+def _zbuduj_wektory_inventories(wektory):
+    tresc = zbuduj_varint(len(wektory))
+    for wektor in wektory:
+        typ = wektor["typ"]
+        if isinstance(typ, str):
+            if typ not in TYP_INVENTORY:
+                raise ValueError(f"nieznany typ inventory: {typ}")
+            typ = TYP_INVENTORY[typ]
+        tresc += struct.pack("<I", int(typ))
+        tresc += _hex_hash_na_le(wektor["hash"])
+    return tresc
+
+
+def odczytaj_wektory_inventories(tresc):
+    ile, poz = odczytaj_varint(tresc, 0)
+    wpisy = []
+    for _ in range(ile):
+        if poz + 36 > len(tresc):
+            raise ValueError("za malo bajtow na inventory")
+        typ = struct.unpack("<I", tresc[poz:poz + 4])[0]
+        hash_hex = _hash_le_na_hex(tresc[poz + 4:poz + 36])
+        wpisy.append({
+            "typ": typ,
+            "typ_nazwa": TYP_INVENTORY_NAZWA.get(typ, "unknown"),
+            "hash": hash_hex,
+        })
+        poz += 36
+    if poz != len(tresc):
+        raise ValueError("smieciowe bajty na koncu inventory")
+    return wpisy
+
+
+def zbuduj_inv(wektory):
+    return zbuduj_wiadomosc("inv", _zbuduj_wektory_inventories(wektory))
+
+
+def zbuduj_getdata(wektory):
+    return zbuduj_wiadomosc("getdata", _zbuduj_wektory_inventories(wektory))
+
+
+def _zbuduj_lancuch_pytania(nazwa, locatory, hash_stop="0" * 64, wersja=70016):
+    tresc = struct.pack("<i", int(wersja))
+    tresc += zbuduj_varint(len(locatory))
+    for hash_hex in locatory:
+        tresc += _hex_hash_na_le(hash_hex)
+    tresc += _hex_hash_na_le(hash_stop)
+    return zbuduj_wiadomosc(nazwa, tresc)
+
+
+def zbuduj_getblocks(locatory, hash_stop="0" * 64, wersja=70016):
+    return _zbuduj_lancuch_pytania("getblocks", locatory, hash_stop, wersja)
+
+
+def zbuduj_getheaders(locatory, hash_stop="0" * 64, wersja=70016):
+    return _zbuduj_lancuch_pytania("getheaders", locatory, hash_stop, wersja)
+
+
+def odczytaj_headers(tresc):
+    ile, poz = odczytaj_varint(tresc, 0)
+    naglowki = []
+    for _ in range(ile):
+        if poz + 80 > len(tresc):
+            raise ValueError("za malo bajtow na naglowek bloku")
+        bajty_naglowka = tresc[poz:poz + 80]
+        wersja = struct.unpack("<i", bajty_naglowka[0:4])[0]
+        prev_hash = _hash_le_na_hex(bajty_naglowka[4:36])
+        merkle_root = _hash_le_na_hex(bajty_naglowka[36:68])
+        czas = struct.unpack("<I", bajty_naglowka[68:72])[0]
+        bits = struct.unpack("<I", bajty_naglowka[72:76])[0]
+        nonce = struct.unpack("<I", bajty_naglowka[76:80])[0]
+        poz += 80
+        tx_count, poz = odczytaj_varint(tresc, poz)
+        if tx_count != 0:
+            raise ValueError("headers musi miec tx_count = 0")
+        naglowki.append({
+            "hash": _hash_le_na_hex(podwojny_sha256(bajty_naglowka)),
+            "wersja": wersja,
+            "prev_hash": prev_hash,
+            "merkle_root": merkle_root,
+            "czas": czas,
+            "bits": bits,
+            "nonce": nonce,
+        })
+    if poz != len(tresc):
+        raise ValueError("smieciowe bajty na koncu headers")
+    return naglowki

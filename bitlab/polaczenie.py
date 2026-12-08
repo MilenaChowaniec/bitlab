@@ -9,8 +9,11 @@ import time
 
 from .logi import log
 from .wiadomosci import (
+    odczytaj_headers,
     odczytaj_pong, odczytaj_version,
-    wytnij_wiadomosci, zbuduj_ping, zbuduj_version, zbuduj_wiadomosc,
+    odczytaj_wektory_inventories,
+    wytnij_wiadomosci, zbuduj_getblocks, zbuduj_getdata, zbuduj_getheaders, zbuduj_ping,
+    zbuduj_version, zbuduj_wiadomosc,
 )
 from .adresy import odczytaj_addr, zbuduj_getaddr
 
@@ -18,6 +21,7 @@ PORT = 8333 # port bitcoina
 LIMIT_PINGU = 10 # ile sekund czekamy na pong od wezla
 LIMIT_PRZYWITANIA = 10 # ile sekund czekamy na polaczenie TCP + version/verack
 LIMIT_GETADDR = 10
+LIMIT_HEADERS = 10
 LACZENIE_TRWA = (0, errno.EINPROGRESS, errno.EWOULDBLOCK, 10035)
 
 
@@ -64,6 +68,9 @@ class Polaczenie:
         self.adresy_getaddr = []
         self._czekam_na_addr = False
         self._addr_dzwonek = threading.Event()
+        self.ostatnie_inventory = []
+        self.ostatnie_naglowki = []
+        self._headers_dzwonek = threading.Event()
 
     @property
     def aktywne(self):
@@ -156,6 +163,26 @@ class Polaczenie:
 
     #  wewnetrzne (watek sieci)
 
+    def wyslij_getdata(self, wektory):
+        if not self.aktywne:
+            return False
+        self.petla.zlec(self._wyslij, zbuduj_getdata(wektory))
+        return True
+
+    def wyslij_getblocks(self, locatory, hash_stop="0" * 64):
+        if not self.aktywne:
+            return False
+        self.petla.zlec(self._wyslij, zbuduj_getblocks(locatory, hash_stop))
+        return True
+
+    def pobierz_headers(self, locatory, hash_stop="0" * 64):
+        if not self.aktywne:
+            return []
+        self._headers_dzwonek.clear()
+        self.petla.zlec(self._zacznij_getheaders, locatory, hash_stop)
+        self._headers_dzwonek.wait(LIMIT_HEADERS)
+        return list(self.ostatnie_naglowki)
+
     def _zacznij(self, rodzina, adres_ip):
         """Otwiera nieblokujace gniazdo i zaczyna laczenie"""
         self.ip = adres_ip[0] 
@@ -210,8 +237,13 @@ class Polaczenie:
                 log.debug("   pong nie pasuje do naszego pingu")
         elif nazwa == "addr":
             self._obsluz_addr(tresc)
+        elif nazwa in ("inv", "getdata"):
+            self._obsluz_inventory(nazwa, tresc)
+        elif nazwa == "headers":
+            self._obsluz_headers(tresc)
         else:
             log.debug(f"   nieznana wiadomosć '{nazwa}'")
+
     def _obsluz_addr(self, tresc):
         """lista adresow innych wezlow """
         try:
@@ -232,6 +264,25 @@ class Polaczenie:
             if len(adresy) > 1:
                 self._addr_dzwonek.set()
 
+    def _obsluz_inventory(self, nazwa, tresc):
+        try:
+            wektory = odczytaj_wektory_inventories(tresc)
+        except ValueError as blad:
+            log.warning(f"uszkodzone {nazwa} od {self.adres}: {blad}")
+            return
+        self.ostatnie_inventory = wektory
+        log.debug(f"   {nazwa}: {len(wektory)} pozycji")
+
+    def _obsluz_headers(self, tresc):
+        try:
+            naglowki = odczytaj_headers(tresc)
+        except ValueError as blad:
+            log.warning(f"uszkodzone headers od {self.adres}: {blad}")
+            return
+        self.ostatnie_naglowki = naglowki
+        log.debug(f"   headers: {len(naglowki)} naglowkow")
+        self._headers_dzwonek.set()
+
     def _zacznij_getaddr(self):
         """Wysyla getaddr"""
         if not self.aktywne:
@@ -242,6 +293,12 @@ class Polaczenie:
 
     def _skoncz_getaddr(self):
         self._czekam_na_addr = False
+
+    def _zacznij_getheaders(self, locatory, hash_stop):
+        if not self.aktywne:
+            return
+        self.ostatnie_naglowki = []
+        self._wyslij(zbuduj_getheaders(locatory, hash_stop))
 
     def _zacznij_ping(self, liczba):
         """Wysyla nasz ping"""
@@ -302,4 +359,5 @@ class Polaczenie:
         self._przywitany.set() 
         self._dzwonek.set() 
         self._addr_dzwonek.set()
+        self._headers_dzwonek.set()
 

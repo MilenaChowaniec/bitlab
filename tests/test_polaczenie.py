@@ -15,7 +15,7 @@ from unittest import mock
 from bitlab.logi import log
 from bitlab.petla import PetlaZdarzen
 from bitlab.polaczenie import Polaczenie
-from bitlab.wiadomosci import zbuduj_wiadomosc
+from bitlab.wiadomosci import zbuduj_inv, zbuduj_wiadomosc
 
 from .udawany_wezel import LICZBA_PINGU_WEZLA, UdawanyWezel, czekaj_az, wspolna_petla
 
@@ -148,6 +148,22 @@ class TestPolaczenie(unittest.TestCase):
         self.assertTrue(czekaj_az(
             lambda: not self.petla.selector.get_key(p.gniazdo).events & selectors.EVENT_WRITE))
         self.assertTrue(p.aktywne)
+
+    def test_wysyla_getdata_i_getblocks(self):
+        w = self.wezel()
+        p = self.polacz(w)
+        hash_hex = "11" * 32
+        self.assertTrue(p.wyslij_getdata([{"typ": "block", "hash": hash_hex}]))
+        self.assertTrue(p.wyslij_getblocks([hash_hex]))
+        self.assertTrue(czekaj_az(lambda: "getdata" in w.odebrane and "getblocks" in w.odebrane))
+
+    def test_odbiera_i_zapamietuje_inv(self):
+        p = self.polacz(self.wezel())
+        tresc = zbuduj_inv([{"typ": "block", "hash": "22" * 32}])[24:]
+        self.petla.zlec(p._obsluz, "inv", tresc).wait(2)
+        self.assertEqual(len(p.ostatnie_inventory), 1)
+        self.assertEqual(p.ostatnie_inventory[0]["typ_nazwa"], "block")
+        self.assertEqual(p.ostatnie_inventory[0]["hash"], "22" * 32)
 
 
 if __name__ == "__main__":
