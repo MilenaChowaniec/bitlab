@@ -15,7 +15,10 @@ LICZBA_PINGU_WEZLA = 777 # liczba w pingu, ktory wezel wysyla do nas
 
 class UdawanyWezel:
 
-    def __init__(self, wita=True, odpowiada_na_ping=True, pinguje_nas=False, rozlacza_po_przywitaniu=False, zajety_po_przywitaniu=0, adresy_dla_getaddr=None, oglasza_adres=None):
+    def __init__(self, wita=True, odpowiada_na_ping=True, pinguje_nas=False, rozlacza_po_przywitaniu=False, zajety_po_przywitaniu=0, adresy_dla_getaddr=None, oglasza_adres=None, wysyla_po_przywitaniu=b"", odpowiedzi=None):
+        self.odpowiedzi = odpowiedzi or {} # nazwa wiadomosci od nas -> bajty (albo funkcja tresc -> bajty), ktore wezel odsyla
+        self.wysyla_po_przywitaniu = wysyla_po_przywitaniu # dowolne bajty wysylane po verack
+        self.odebrane_tresci = [] # (nazwa, tresc) wszystkich wiadomosci od nas
         self.wita = wita
         self.odpowiada_na_ping = odpowiada_na_ping
         self.pinguje_nas = pinguje_nas
@@ -55,6 +58,10 @@ class UdawanyWezel:
             bufor += dane
             for nazwa, tresc in wytnij_wiadomosci(bufor):
                 self.odebrane.append(nazwa)
+                self.odebrane_tresci.append((nazwa, tresc))
+                if nazwa in self.odpowiedzi:
+                    odpowiedz = self.odpowiedzi[nazwa]
+                    klient.sendall(odpowiedz(tresc) if callable(odpowiedz) else odpowiedz)
 
                 if nazwa == "version" and self.wita:
                     # wezel odpowiada swoim version i verack
@@ -64,6 +71,8 @@ class UdawanyWezel:
                     if self.rozlacza_po_przywitaniu:
                         time.sleep(0.2) 
                         return
+                    if self.wysyla_po_przywitaniu:
+                        klient.sendall(self.wysyla_po_przywitaniu)
                     if self.oglasza_adres:
                         klient.sendall(zbuduj_addr([self.oglasza_adres]))
                     if self.pinguje_nas:

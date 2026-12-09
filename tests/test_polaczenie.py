@@ -15,7 +15,9 @@ from unittest import mock
 from bitlab.logi import log
 from bitlab.petla import PetlaZdarzen
 from bitlab.polaczenie import Polaczenie
-from bitlab.wiadomosci import zbuduj_alert, zbuduj_inv, zbuduj_message, zbuduj_reject, zbuduj_wiadomosc
+from bitlab.wiadomosci import (
+    odczytaj_reject, zbuduj_alert, zbuduj_inv, zbuduj_message, zbuduj_reject, zbuduj_wiadomosc,
+)
 
 from .udawany_wezel import LICZBA_PINGU_WEZLA, UdawanyWezel, czekaj_az, wspolna_petla
 
@@ -147,6 +149,17 @@ class TestPolaczenie(unittest.TestCase):
 
         self.assertTrue(czekaj_az(
             lambda: not self.petla.selector.get_key(p.gniazdo).events & selectors.EVENT_WRITE))
+        self.assertTrue(p.aktywne)
+
+    def test_zla_suma_kontrolna_reject_i_polaczenie_zostaje(self):
+        zepsuta = bytearray(zbuduj_wiadomosc("ping", bytes(8)))
+        zepsuta[-1] ^= 0xFF
+        w = self.wezel(wysyla_po_przywitaniu=bytes(zepsuta) + zbuduj_wiadomosc("ping", bytes(8)))
+        p = self.polacz(w)
+        self.assertTrue(czekaj_az(lambda: "reject" in w.odebrane), f"wezel dostal: {w.odebrane}")
+        reject = odczytaj_reject(dict(w.odebrane_tresci)["reject"])
+        self.assertEqual((reject["komenda"], reject["kod"], reject["powod"]), ("ping", 1, "zla suma kontrolna"))
+        self.assertTrue(czekaj_az(lambda: p.pingi == 1)) # dobry ping po zlym zostal obsluzony
         self.assertTrue(p.aktywne)
 
     def test_wysyla_getdata_i_getblocks(self):

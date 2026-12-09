@@ -1,6 +1,7 @@
 """Jedno polaczenie z wezlem Bitcoina"""
 
-import errno     
+import collections
+import errno
 import os     
 import random  
 import socket    
@@ -8,7 +9,11 @@ import threading
 import time    
 
 from .logi import log
+from .bloki import lancuch
+from .magazyn import magazyn
 from .wiadomosci import (
+    TYP_INVENTORY, WITNESS, odczytaj_lancuch_pytania, zbuduj_block, zbuduj_headers, zbuduj_inv, zbuduj_notfound,
+    zbuduj_tx, zbuduj_varint,
     odczytaj_alert,
     odczytaj_block,
     odczytaj_headers,
@@ -28,7 +33,11 @@ LIMIT_PINGU = 10 # ile sekund czekamy na pong od wezla
 LIMIT_PRZYWITANIA = 10 # ile sekund czekamy na polaczenie TCP + version/verack
 LIMIT_GETADDR = 10
 LIMIT_HEADERS = 10
+LIMIT_TX = 10 # ile sekund czekamy na tx po getdata
+LIMIT_BLOKU = 30 # blok ma do kilku MB, wiec czekamy dluzej
+ILE_OGLOSZONYCH_TX = 1000 # ile ostatnich ogloszonych transakcji pamietamy
 LACZENIE_TRWA = (0, errno.EINPROGRESS, errno.EWOULDBLOCK, 10035)
+REJECT_MALFORMED = 0x01 # kod reject: wiadomosc uszkodzona
 
 
 def blad_sieci(kod):
@@ -82,6 +91,15 @@ class Polaczenie:
         self.ostatnia_tx = None
         self.ostatni_block = None
         self._headers_dzwonek = threading.Event()
+
+        # Do transakcji: hashe ogloszone przez wezel w inv (najnowsze na koncu)
+        self.ogloszone_tx = collections.deque(maxlen=ILE_OGLOSZONYCH_TX)
+        # getdata o jeden obiekt (tx albo block) i czekanie na niego
+        self._obiekt_dzwonek = threading.Event() # dzwoni, gdy przyjdzie obiekt albo notfound
+        self._czekam_na = None # hash obiektu, o ktory prosilismy
+        self._pobrany = None
+        self.nie_znaleziono = False # wezel odpowiedzial notfound
+        self.wyslane_obiekty = 0 # ile tx/block wyslalismy na getdata od wezla
 
     @property
     def aktywne(self):
@@ -149,7 +167,8 @@ class Polaczenie:
                 raise ConnectionError("wezel zamknal polaczenie")
             self.bufor += dane # dokladamy na koniec bufora
             # wycinamy z bufora wszystkie CALE wiadomosci
-            for nazwa, tresc in wytnij_wiadomosci(self.bufor):
+            # zla suma kontrolna: pomijamy wiadomosc i odsylamy reject (zly magic nadal konczy polaczenie)
+            for nazwa, tresc in wytnij_wiadomosci(self.bufor, przy_zlej_sumie=self._zla_suma):
                 log.debug(f"odebrano od wezla: {nazwa} ({24 + len(tresc)} B)") # 24 B to naglowek
                 self._obsluz(nazwa, tresc)
         except BlockingIOError:
@@ -167,7 +186,8 @@ class Polaczenie:
                 return
             log.debug(f"polaczenie TCP z {self.adres}:{self.port} otwarte")
             self.stan = "witanie"
-            self._wyslij(zbuduj_version(self.ip, self.port)) # pierwsza wiadomosc: nasz version
+            # pierwsza wiadomosc: nasz version; relay=True - wezel ma nam ogloszac nowe transakcje
+            self._wyslij(zbuduj_version(self.ip, self.port, relay=True))
             return
 
         self._wypchnij()
@@ -193,6 +213,52 @@ class Polaczenie:
         self.petla.zlec(self._zacznij_getheaders, locatory, hash_stop)
         self._headers_dzwonek.wait(LIMIT_HEADERS)
         return list(self.ostatnie_naglowki)
+
+    def pobierz_tx(self, hash_hex):
+        """Wysyla getdata o transakcje i czeka na nia
+
+        Zwraca odczytana transakcje albo None; nie_znaleziono mowi, czy wezel odpowiedzial notfound
+        """
+        return self._pobierz("tx", hash_hex, LIMIT_TX)
+
+    def pobierz_block(self, hash_hex):
+        """Jak pobierz_tx, ale dla bloku"""
+        return self._pobierz("block", hash_hex, LIMIT_BLOKU)
+
+    def _pobierz(self, typ, hash_hex, limit):
+        if not self.aktywne:
+            return None
+        self._obiekt_dzwonek.clear()
+        self.petla.zlec(self._zacznij_getdata, typ, hash_hex)
+        self._obiekt_dzwonek.wait(limit)
+        self.petla.zlec(self._skoncz_getdata).wait(2)
+        return self._pobrany
+
+    def wyslij_inv(self, wektory):
+        """inv: ogloszenie "mam te bloki/transakcje" """
+        if not self.aktywne:
+            return False
+        self.petla.zlec(self._wyslij, zbuduj_inv(wektory))
+        return True
+
+    def wyslij_tx(self, bajty_tx):
+        if not self.aktywne:
+            return False
+        self.petla.zlec(self._wyslij, zbuduj_tx(bajty_tx))
+        return True
+
+    def wyslij_block(self, bajty_bloku):
+        if not self.aktywne:
+            return False
+        self.petla.zlec(self._wyslij, zbuduj_block(bajty_bloku))
+        return True
+
+    def wyslij_headers(self, naglowki):
+        """headers: do 2000 surowych (80 B) naglowkow"""
+        if not self.aktywne:
+            return False
+        self.petla.zlec(self._wyslij, zbuduj_headers(naglowki))
+        return True
 
     def wyslij_message(self, tekst):
         if not self.aktywne:
@@ -229,6 +295,11 @@ class Polaczenie:
         self.petla.pilnuj(self) 
         self.petla.chce_pisac(self, True) 
 
+    def _zla_suma(self, nazwa):
+        """Wiadomosc ze zla suma kontrolna: pomijamy ja i zglaszamy wezlowi przez reject"""
+        log.warning(f"zla suma kontrolna w wiadomosci '{nazwa}' od {self.adres}, pomijam (odsylam reject)")
+        self._wyslij(zbuduj_reject(nazwa, REJECT_MALFORMED, "zla suma kontrolna"))
+
     def _obsluz(self, nazwa, tresc):
         """Reaguje na jedna wiadomosc od wezla"""
 
@@ -240,7 +311,7 @@ class Polaczenie:
             elif nazwa == "verack":
                 self._dostalem_verack = True
             else:
-                log.debug(f"   nieznana wiadomosć '{nazwa}', pomijam")
+                log.debug(f"   nieznana wiadomosc '{nazwa}', pomijam")
 
             if self.version is not None and self._dostalem_verack: # mamy oba = przywitani
                 self.stan = "gotowe"
@@ -268,6 +339,8 @@ class Polaczenie:
             self._obsluz_addr(tresc)
         elif nazwa in ("inv", "getdata"):
             self._obsluz_inventory(nazwa, tresc)
+        elif nazwa == "getheaders":
+            self._obsluz_getheaders(tresc)
         elif nazwa == "headers":
             self._obsluz_headers(tresc)
         elif nazwa == "message":
@@ -280,8 +353,10 @@ class Polaczenie:
             self._obsluz_tx(tresc)
         elif nazwa == "block":
             self._obsluz_block(tresc)
+        elif nazwa == "notfound":
+            self._obsluz_notfound(tresc)
         else:
-            log.debug(f"   nieznana wiadomosć '{nazwa}'")
+            log.debug(f"   nieznana wiadomosc '{nazwa}'")
 
     def _obsluz_addr(self, tresc):
         """lista adresow innych wezlow """
@@ -309,8 +384,64 @@ class Polaczenie:
         except ValueError as blad:
             log.warning(f"uszkodzone {nazwa} od {self.adres}: {blad}")
             return
-        self.ostatnie_inventory = wektory
         log.debug(f"   {nazwa}: {len(wektory)} pozycji")
+
+        if nazwa == "inv":
+            transakcje = [w["hash"] for w in wektory if w["typ_nazwa"] == "tx"]
+            self.ogloszone_tx.extend(transakcje)
+            if wektory and len(transakcje) == len(wektory):
+                # same ogloszenia transakcji przychodza co chwile - nie zastepuja
+                # ostatniego inventory (np. listy blokow z getblocks)
+                return
+        self.ostatnie_inventory = wektory
+        if nazwa == "getdata":
+            self._odpowiedz_na_getdata(wektory)
+
+    def _odpowiedz_na_getdata(self, wektory):
+        """Wezel prosi o obiekty: wysylamy te, ktore mamy w magazynie, o reszte - notfound"""
+        brak = []
+        for w in wektory:
+            z_witness = bool(w["typ"] & WITNESS)
+            if w["typ_nazwa"] == "tx" and magazyn.tx(w["hash"]) is not None:
+                tx = odczytaj_tx(magazyn.tx(w["hash"]))
+                self._wyslij(zbuduj_tx(tx["bajty"] if z_witness else tx["bajty_bez_witness"]))
+            elif w["typ_nazwa"] == "block" and magazyn.block(w["hash"]) is not None:
+                bajty = magazyn.block(w["hash"])
+                if not z_witness: # stary format: transakcje bez danych witness
+                    blok = odczytaj_block(bajty)
+                    bajty = blok["naglowek"] + zbuduj_varint(blok["tx_count"]) + b"".join(
+                        tx["bajty_bez_witness"] for tx in blok["transakcje"])
+                self._wyslij(zbuduj_block(bajty))
+            else:
+                brak.append(w)
+                continue
+            self.wyslane_obiekty += 1
+            log.debug(f"   wyslano {w['typ_nazwa']} {w['hash']} na getdata od wezla")
+        if brak:
+            self._wyslij(zbuduj_notfound(brak))
+
+    def _obsluz_getheaders(self, tresc):
+        """Wezel prosi o naglowki: odsylamy do 2000 znanych naglowkow po jego locatorze"""
+        try:
+            locatory, stop = odczytaj_lancuch_pytania(tresc)
+        except ValueError as blad:
+            log.warning(f"uszkodzone getheaders od {self.adres}: {blad}")
+            return
+        naglowki = lancuch.naglowki_po(locatory, stop)
+        log.debug(f"   getheaders od wezla: odsylamy {len(naglowki)} naglowkow")
+        self._wyslij(zbuduj_headers(naglowki))
+
+    def _obsluz_notfound(self, tresc):
+        """Wezel nie ma obiektow, o ktore prosilismy w getdata"""
+        try:
+            wektory = odczytaj_wektory_inventories(tresc)
+        except ValueError as blad:
+            log.warning(f"uszkodzone notfound od {self.adres}: {blad}")
+            return
+        log.debug(f"   notfound: {len(wektory)} pozycji")
+        if any(w["hash"] == self._czekam_na for w in wektory):
+            self.nie_znaleziono = True
+            self._obiekt_dzwonek.set()
 
     def _obsluz_headers(self, tresc):
         try:
@@ -356,7 +487,11 @@ class Polaczenie:
             log.warning(f"uszkodzone tx od {self.adres}: {blad}")
             return
         self.ostatnia_tx = tx
+        magazyn.dodaj_tx(tx["hash"], tx["bajty"])
         log.debug(f"   tx: {tx['hash']} wejscia={tx['wejscia']} wyjscia={tx['wyjscia']}")
+        if tx["hash"] == self._czekam_na:
+            self._pobrany = tx
+            self._obiekt_dzwonek.set()
 
     def _obsluz_block(self, tresc):
         try:
@@ -365,7 +500,11 @@ class Polaczenie:
             log.warning(f"uszkodzone block od {self.adres}: {blad}")
             return
         self.ostatni_block = blok
+        magazyn.dodaj_block(blok["hash"], tresc)
         log.debug(f"   block: {blok['hash']} tx={blok['tx_count']}")
+        if blok["hash"] == self._czekam_na:
+            self._pobrany = blok
+            self._obiekt_dzwonek.set()
 
     def _zacznij_getaddr(self):
         """Wysyla getaddr"""
@@ -383,6 +522,18 @@ class Polaczenie:
             return
         self.ostatnie_naglowki = []
         self._wyslij(zbuduj_getheaders(locatory, hash_stop))
+
+    def _zacznij_getdata(self, typ, hash_hex):
+        if not self.aktywne:
+            return
+        self._czekam_na = hash_hex
+        self._pobrany = None
+        self.nie_znaleziono = False
+        # prosimy o wersje z danymi witness (SegWit), zeby dostac cala transakcje/blok
+        self._wyslij(zbuduj_getdata([{"typ": TYP_INVENTORY[typ] | WITNESS, "hash": hash_hex}]))
+
+    def _skoncz_getdata(self):
+        self._czekam_na = None
 
     def _zacznij_ping(self, liczba):
         """Wysyla nasz ping"""
@@ -444,4 +595,5 @@ class Polaczenie:
         self._dzwonek.set() 
         self._addr_dzwonek.set()
         self._headers_dzwonek.set()
+        self._obiekt_dzwonek.set()
 
