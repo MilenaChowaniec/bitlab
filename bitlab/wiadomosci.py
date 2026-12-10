@@ -11,6 +11,8 @@ TYP_INVENTORY = {
     "tx": 1,
     "block": 2,
 }
+WITNESS = 0x40000000 # flaga w typie inventory: "wyslij razem z danymi witness (SegWit)"
+MAX_HEADERS = 2000 # najwiecej naglowkow w jednej wiadomosci headers
 
 TYP_INVENTORY_NAZWA = {wartosc: nazwa for nazwa, wartosc in TYP_INVENTORY.items()}
 
@@ -59,8 +61,13 @@ def sprawdz_sume(tresc, suma):
     return podwojny_sha256(tresc)[:4] == suma
 
 
-def wytnij_wiadomosci(bufor):
-    """Wycina z bufora wszystkie cale wiadomosci i zwraca je jako liste (nazwa, tresc)"""
+def wytnij_wiadomosci(bufor, przy_zlej_sumie=None):
+    """Wycina z bufora wszystkie cale wiadomosci i zwraca je jako liste (nazwa, tresc)
+
+    Wiadomosc ze zla suma kontrolna jest juz wycieta z bufora, wiec kolejne da sie czytac dalej.
+    Bez przy_zlej_sumie zgloszony zostaje ValueError; z nia wiadomosc jest pomijana,
+    a przy_zlej_sumie(nazwa) dostaje jej nazwe (np. zeby odeslac reject).
+    """
     wiadomosci = []
     while len(bufor) >= 24:                
         nazwa, dlugosc, suma = odczytaj_naglowek(bytes(bufor[:24]))
@@ -69,7 +76,10 @@ def wytnij_wiadomosci(bufor):
         tresc = bytes(bufor[24:24 + dlugosc])
         del bufor[:24 + dlugosc]          
         if not sprawdz_sume(tresc, suma):
-            raise ValueError(f"zla suma kontrolna w wiadomosci '{nazwa}': wiadomosc uszkodzona")
+            if przy_zlej_sumie is None:
+                raise ValueError(f"zla suma kontrolna w wiadomosci '{nazwa}': wiadomosc uszkodzona")
+            przy_zlej_sumie(nazwa)
+            continue
         wiadomosci.append((nazwa, tresc))
     return wiadomosci
 
@@ -145,17 +155,22 @@ def odczytaj_adres_sieciowy(dane, poz):
     return {"uslugi": uslugi, "ip": ip, "port": port}, poz + 26
 
 
-def zbuduj_version(ip, port):
-    """Nasz version"""
+def zbuduj_version(ip, port, relay=False):
+    """Nasz version
+
+    relay=True prosi wezel, zeby ogloszal nam (inv) nowe transakcje - potrzebne, zeby pobrac
+    najnowsza transakcje. Domyslnie wylaczone: ogloszenia przychodza co chwile, a obecna
+    obsluga inv nadpisywalaby nimi liste blokow z getblocks.
+    """
     tresc = struct.pack("<i", 70016) # wersja protokolu
     tresc += struct.pack("<Q", 0)                        
     tresc += struct.pack("<q", int(time.time()))          
     tresc += zbuduj_adres_sieciowy(ip, port) # adres wezla, do ktorego mowimy
     tresc += zbuduj_adres_sieciowy("0.0.0.0", 0) # nasz adres 
     tresc += struct.pack("<Q", random.getrandbits(64)) # losowa liczba (nonce)
-    tresc += zbuduj_varstr(b"/BitLab:0.1/") # nazwa programu: dlugosć + tekst
-    tresc += struct.pack("<i", 0)                    
-    tresc += b"\x00"                                   
+    tresc += zbuduj_varstr(b"/BitLab:0.1/") # nazwa programu: dlugosc + tekst
+    tresc += struct.pack("<i", 0)
+    tresc += b"\x01" if relay else b"\x00" # relay: czy chcemy dostawac ogloszenia transakcji
     return zbuduj_wiadomosc("version", tresc)
 
 
@@ -217,7 +232,7 @@ def odczytaj_wektory_inventories(tresc):
         hash_hex = _hash_le_na_hex(tresc[poz + 4:poz + 36])
         wpisy.append({
             "typ": typ,
-            "typ_nazwa": TYP_INVENTORY_NAZWA.get(typ, "unknown"),
+            "typ_nazwa": TYP_INVENTORY_NAZWA.get(typ & ~WITNESS, "unknown"),
             "hash": hash_hex,
         })
         poz += 36
@@ -276,6 +291,7 @@ def odczytaj_headers(tresc):
             "czas": czas,
             "bits": bits,
             "nonce": nonce,
+            "surowy": bytes(bajty_naglowka),
         })
     if poz != len(tresc):
         raise ValueError("smieciowe bajty na koncu headers")
@@ -338,76 +354,154 @@ def odczytaj_alert(tresc):
     }
 
 
-def _przeskocz_tx(dane, poz):
+def _odczytaj_tx(dane, poz):
+    """Czyta jedna transakcje od pozycji poz (zwykla albo SegWit). Zwraca (tx, pozycja za nia)
+
+    W formacie SegWit po wersji sa bajty 00 01 (marker i flaga), a po wyjsciach dane witness
+    kazdego wejscia. Hash transakcji (txid) liczy sie z bajtow BEZ markera, flagi i witness.
+    """
     start = poz
     if poz + 4 > len(dane):
         raise ValueError("za malo bajtow na wersje tx")
+    wersja = struct.unpack("<i", dane[poz:poz + 4])[0]
     poz += 4
 
-    wejscia, poz = odczytaj_varint(dane, poz)
-    for _ in range(wejscia):
+    segwit = dane[poz:poz + 2] == b"\x00\x01"
+    if segwit:
+        poz += 2
+    poczatek_wejsc = poz
+
+    ile_wejsc, poz = odczytaj_varint(dane, poz)
+    wejscia = []
+    for _ in range(ile_wejsc):
         if poz + 36 > len(dane):
             raise ValueError("za malo bajtow na wejscie tx")
-        poz += 36
-        dl_skryptu, poz = odczytaj_varint(dane, poz)
+        poprzednia = _hash_le_na_hex(dane[poz:poz + 32])
+        indeks = struct.unpack("<I", dane[poz + 32:poz + 36])[0]
+        dl_skryptu, poz = odczytaj_varint(dane, poz + 36)
         if poz + dl_skryptu + 4 > len(dane):
             raise ValueError("za malo bajtow na skrypt/signature tx")
+        wejscia.append({
+            "poprzednia_tx": poprzednia, # z ktorej transakcji pochodza srodki
+            "indeks": indeks, # ktore wyjscie tamtej transakcji
+            "coinbase": poprzednia == "0" * 64 and indeks == 0xFFFFFFFF, # nowe monety z wydobycia
+            "skrypt": dane[poz:poz + dl_skryptu],
+            "sekwencja": struct.unpack("<I", dane[poz + dl_skryptu:poz + dl_skryptu + 4])[0],
+            "witness": [],
+        })
         poz += dl_skryptu + 4
 
-    wyjscia, poz = odczytaj_varint(dane, poz)
-    for _ in range(wyjscia):
+    ile_wyjsc, poz = odczytaj_varint(dane, poz)
+    wyjscia = []
+    for _ in range(ile_wyjsc):
         if poz + 8 > len(dane):
             raise ValueError("za malo bajtow na wartosc wyjscia tx")
-        poz += 8
-        dl_skryptu, poz = odczytaj_varint(dane, poz)
+        wartosc = struct.unpack("<q", dane[poz:poz + 8])[0] # w satoshi (1 BTC = 100 000 000)
+        dl_skryptu, poz = odczytaj_varint(dane, poz + 8)
         if poz + dl_skryptu > len(dane):
             raise ValueError("za malo bajtow na scriptPubKey")
+        wyjscia.append({"wartosc": wartosc, "skrypt": dane[poz:poz + dl_skryptu]})
         poz += dl_skryptu
+    koniec_wyjsc = poz
+
+    if segwit:
+        for wejscie in wejscia:
+            ile, poz = odczytaj_varint(dane, poz)
+            for _ in range(ile):
+                dl, poz = odczytaj_varint(dane, poz)
+                if poz + dl > len(dane):
+                    raise ValueError("za malo bajtow na witness")
+                wejscie["witness"].append(dane[poz:poz + dl])
+                poz += dl
 
     if poz + 4 > len(dane):
         raise ValueError("za malo bajtow na lock_time tx")
+    lock_time = struct.unpack("<I", dane[poz:poz + 4])[0]
     poz += 4
-    return poz, dane[start:poz]
+
+    calosc = bytes(dane[start:poz])
+    bez_witness = bytes(dane[start:start + 4] + dane[poczatek_wejsc:koniec_wyjsc] + dane[poz - 4:poz])
+    return {
+        "hash": _hash_le_na_hex(podwojny_sha256(bez_witness)), # txid
+        "wtxid": _hash_le_na_hex(podwojny_sha256(calosc)),
+        "wersja": wersja,
+        "segwit": segwit,
+        "wejscia": ile_wejsc,
+        "wyjscia": ile_wyjsc,
+        "lista_wejsc": wejscia,
+        "lista_wyjsc": wyjscia,
+        "lock_time": lock_time,
+        "rozmiar": len(calosc),
+        "waga": len(bez_witness) * 3 + len(calosc), # limit bloku: 4 000 000
+        "bajty": calosc,
+        "bajty_bez_witness": bez_witness,
+    }, poz
 
 
 def odczytaj_tx(tresc):
-    koniec, tx_bajty = _przeskocz_tx(tresc, 0)
+    tx, koniec = _odczytaj_tx(tresc, 0)
     if koniec != len(tresc):
         raise ValueError("smieciowe bajty na koncu tx")
-    wejscia, poz2 = odczytaj_varint(tresc, 4)
-    for _ in range(wejscia):
-        poz2 += 36
-        dl, poz2 = odczytaj_varint(tresc, poz2)
-        poz2 += dl + 4
-    wyjscia, _ = odczytaj_varint(tresc, poz2)
-    return {
-        "hash": _hash_le_na_hex(podwojny_sha256(tx_bajty)),
-        "wersja": struct.unpack("<i", tresc[0:4])[0],
-        "wejscia": wejscia,
-        "wyjscia": wyjscia,
-        "rozmiar": len(tresc),
-    }
+    return tx
 
 
 def odczytaj_block(tresc):
     if len(tresc) < 81:
         raise ValueError("za malo bajtow na block")
-    naglowek = tresc[:80]
+    naglowek = bytes(tresc[:80])
     tx_count, poz = odczytaj_varint(tresc, 80)
-    txs = []
+    transakcje = []
     for _ in range(tx_count):
-        poz, tx_bajty = _przeskocz_tx(tresc, poz)
-        txs.append(_hash_le_na_hex(podwojny_sha256(tx_bajty)))
+        tx, poz = _odczytaj_tx(tresc, poz)
+        transakcje.append(tx)
     if poz != len(tresc):
         raise ValueError("smieciowe bajty na koncu block")
     return {
         "hash": _hash_le_na_hex(podwojny_sha256(naglowek)),
+        "wersja": struct.unpack("<i", naglowek[0:4])[0],
         "prev_hash": _hash_le_na_hex(naglowek[4:36]),
         "merkle_root": _hash_le_na_hex(naglowek[36:68]),
         "czas": struct.unpack("<I", naglowek[68:72])[0],
         "bits": struct.unpack("<I", naglowek[72:76])[0],
         "nonce": struct.unpack("<I", naglowek[76:80])[0],
         "tx_count": tx_count,
-        "tx_hashes": txs,
+        "tx_hashes": [tx["hash"] for tx in transakcje],
+        "transakcje": transakcje,
         "rozmiar": len(tresc),
+        "naglowek": naglowek,
     }
+
+
+def zbuduj_tx(bajty_tx):
+    return zbuduj_wiadomosc("tx", bytes(bajty_tx))
+
+
+def zbuduj_block(bajty_bloku):
+    return zbuduj_wiadomosc("block", bytes(bajty_bloku))
+
+
+def zbuduj_notfound(wektory):
+    return zbuduj_wiadomosc("notfound", _zbuduj_wektory_inventories(wektory))
+
+
+def zbuduj_headers(naglowki):
+    """headers: lista 80-bajtowych naglowkow (najwyzej 2000), po kazdym tx_count = 0"""
+    if len(naglowki) > MAX_HEADERS:
+        raise ValueError(f"headers moze miec najwyzej {MAX_HEADERS} naglowkow")
+    tresc = zbuduj_varint(len(naglowki))
+    for naglowek in naglowki:
+        if len(naglowek) != 80:
+            raise ValueError("naglowek bloku ma 80 bajtow")
+        tresc += bytes(naglowek) + b"\x00"
+    return zbuduj_wiadomosc("headers", tresc)
+
+
+def odczytaj_lancuch_pytania(tresc):
+    """Czyta getblocks/getheaders od wezla. Zwraca (lista locatorow, hash_stop)"""
+    if len(tresc) < 4:
+        raise ValueError("za malo bajtow na wersje")
+    ile, poz = odczytaj_varint(tresc, 4)
+    if poz + 32 * (ile + 1) != len(tresc):
+        raise ValueError("zla dlugosc getheaders/getblocks")
+    locatory = [_hash_le_na_hex(tresc[poz + 32 * i:poz + 32 * i + 32]) for i in range(ile)]
+    return locatory, _hash_le_na_hex(tresc[poz + 32 * ile:])

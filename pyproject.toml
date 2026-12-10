@@ -7,9 +7,7 @@ name = "bitlab"
 version = "0.1"
 description = "BitLab - przegladarka sieci P2P Bitcoina"
 requires-python = ">=3.8"
-dependencies = [
-    "pyreadline3; sys_platform == 'win32'",
-]
+dependencies = []
 
 [project.scripts]
 bitlab = "bitlab.cli:main"

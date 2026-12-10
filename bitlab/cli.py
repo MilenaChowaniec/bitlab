@@ -7,8 +7,11 @@ from collections import Counter
 from . import logi                             
 from .logi import log                          
 from .petla import PetlaZdarzen                
-from .polaczenie import LIMIT_GETADDR, LIMIT_PINGU, PORT, Polaczenie  
-from .wiadomosci import TYP_INVENTORY, opisz_uslugi           
+from .bloki import lancuch, sprawdz_blok, sprawdz_naglowki
+from .magazyn import magazyn
+from .polaczenie import LIMIT_BLOKU, LIMIT_GETADDR, LIMIT_PINGU, LIMIT_TX, PORT, Polaczenie
+from .skrypty import opisz_skrypt  
+from .wiadomosci import MAX_HEADERS, TYP_INVENTORY, odczytaj_tx, opisz_uslugi           
 from .wezly import WATKI_CRAWL, RejestrAdresow, odkryj_wezly, szukaj_rekurencyjnie, szukaj_wezlow
 # wszystkie polaczenia: numer -> Polaczenie
 polaczenia = {}
@@ -55,7 +58,7 @@ def wypisz_version(w):
 
     print(f"  program wezla: {w['nazwa']}")           
     print(f"  wersja protokolu: {w['wersja']}")       
-    print(f"  liczba bloków: {w['wysokosc']}")       
+    print(f"  liczba blokow: {w['wysokosc']}")       
     print(f"  uslugi: {w['uslugi']}")                
     for opis in opisz_uslugi(w["uslugi"]):      
         print(f"                    - {opis}")
@@ -99,7 +102,7 @@ def polecenie_connect(argumenty):
         # polacz() czeka, az skonczy sie przywitanie (version/verack) albo minie limit czasu
         nowe.polacz()
     except (OSError, ValueError) as blad:
-        log.error(f"nie udalo sie polaczyć z wezlem: {adres}:{port}: {blad}")
+        log.error(f"nie udalo sie polaczyc z wezlem: {adres}:{port}: {blad}")
         return
 
     numer = nastepny_numer
@@ -273,29 +276,65 @@ def _czy_hash(hash_hex):
     return True
 
 
+def _rozdziel_numer(argumenty, tylko_istniejacy=False):
+    """Oddziela numer polaczenia [nr] od reszty argumentow
+
+    Pierwszy argument jest numerem polaczenia, gdy sklada sie z samych cyfr i jest krotszy
+    niz hash (64 znaki). Przy tylko_istniejacy=True (message, alert) numerem jest tylko numer
+    istniejacego polaczenia, bo tekst albo payload tez moga zaczynac sie od liczby.
+    Zwraca ([numer] albo [], reszta) - pierwsza czesc idzie prosto do wybierz_polaczenie().
+    """
+    if argumenty and argumenty[0].isdigit() and len(argumenty[0]) < 64:
+        if not tylko_istniejacy or int(argumenty[0]) in polaczenia:
+            return argumenty[:1], argumenty[1:]
+    return [], argumenty
+
+
 def polecenie_inv(argumenty):
-    if argumenty:
-        print("popraw polecenie, poprawne uzycie: inv")
+    numer, argumenty = _rozdziel_numer(argumenty)
+    if len(argumenty) == 1:
+        print("popraw polecenie, poprawne uzycie: inv [nr] albo inv [nr] <tx|block> <hash> [hash...]")
         return
-    polaczenie = wybierz_polaczenie([])
+    polaczenie = wybierz_polaczenie(numer)
     if polaczenie is None:
         return
+
+    if argumenty: # wysylamy inv: "mam te bloki/transakcje"
+        typ = argumenty[0].lower()
+        if typ not in ("tx", "block"):
+            print("typ musi byc tx albo block")
+            return
+        hashe = [h.lower() for h in argumenty[1:]]
+        if not all(_czy_hash(h) for h in hashe):
+            print("kazdy hash musi miec 64 znaki hex")
+            return
+        if not polaczenie.wyslij_inv([{"typ": typ, "hash": h} for h in hashe]):
+            print("polaczenie nie jest aktywne")
+            return
+        print(f"wyslano inv: {len(hashe)} x {typ}")
+        mamy = magazyn.tx if typ == "tx" else magazyn.block
+        if not all(mamy(h) for h in hashe):
+            print(f"uwaga: nie wszystkie ogloszone obiekty sa w magazynie - na getdata o nie wezel dostanie notfound")
+        return
+
     wektory = polaczenie.ostatnie_inventory
     if not wektory:
         print("brak odebranej wiadomosci inv/getdata na tym polaczeniu")
-        return
-    print(f"ostatnie inventory: {len(wektory)} pozycji")
-    for i, wektor in enumerate(wektory[:20], 1):
-        print(f" {i:>3}  {wektor['typ_nazwa']:<7} {wektor['hash']}")
-    if len(wektory) > 20:
-        print(f" ... i jeszcze {len(wektory) - 20}")
+    else:
+        print(f"ostatnie inventory: {len(wektory)} pozycji")
+        for i, wektor in enumerate(wektory[:20], 1):
+            print(f" {i:>3}  {wektor['typ_nazwa']:<7} {wektor['hash']}")
+        if len(wektory) > 20:
+            print(f" ... i jeszcze {len(wektory) - 20}")
+    print(f"transakcji ogloszonych przez wezel: {len(polaczenie.ogloszone_tx)} (najnowsza: tx)")
 
 
 def polecenie_getdata(argumenty):
+    numer, argumenty = _rozdziel_numer(argumenty)
     if not (1 <= len(argumenty) <= 2):
-        print("popraw polecenie, poprawne uzycie: getdata <hash> [typ]")
+        print("popraw polecenie, poprawne uzycie: getdata [nr] <hash> [typ]")
         return
-    polaczenie = wybierz_polaczenie([])
+    polaczenie = wybierz_polaczenie(numer)
     if polaczenie is None:
         return
 
@@ -317,10 +356,11 @@ def polecenie_getdata(argumenty):
 
 
 def polecenie_getblocks(argumenty):
+    numer, argumenty = _rozdziel_numer(argumenty)
     if not (1 <= len(argumenty) <= 2):
-        print("popraw polecenie, poprawne uzycie: getblocks <hash_locator> [hash_stop]")
+        print("popraw polecenie, poprawne uzycie: getblocks [nr] <hash_locator> [hash_stop]")
         return
-    polaczenie = wybierz_polaczenie([])
+    polaczenie = wybierz_polaczenie(numer)
     if polaczenie is None:
         return
 
@@ -338,10 +378,11 @@ def polecenie_getblocks(argumenty):
 
 
 def polecenie_getheaders(argumenty):
+    numer, argumenty = _rozdziel_numer(argumenty)
     if not (1 <= len(argumenty) <= 2):
-        print("popraw polecenie, poprawne uzycie: getheaders <hash_locator> [hash_stop]")
+        print("popraw polecenie, poprawne uzycie: getheaders [nr] <hash_locator> [hash_stop]")
         return
-    polaczenie = wybierz_polaczenie([])
+    polaczenie = wybierz_polaczenie(numer)
     if polaczenie is None:
         return
 
@@ -364,7 +405,8 @@ def polecenie_getheaders(argumenty):
 
 
 def polecenie_message(argumenty):
-    polaczenie = wybierz_polaczenie([])
+    numer, argumenty = _rozdziel_numer(argumenty, tylko_istniejacy=True)
+    polaczenie = wybierz_polaczenie(numer)
     if polaczenie is None:
         return
 
@@ -383,7 +425,8 @@ def polecenie_message(argumenty):
 
 
 def polecenie_reject(argumenty):
-    polaczenie = wybierz_polaczenie([])
+    numer, argumenty = _rozdziel_numer(argumenty)
+    polaczenie = wybierz_polaczenie(numer)
     if polaczenie is None:
         return
 
@@ -398,7 +441,7 @@ def polecenie_reject(argumenty):
         return
 
     if len(argumenty) < 3:
-        print("popraw polecenie, poprawne uzycie: reject <komenda> <kod> <powod>")
+        print("popraw polecenie, poprawne uzycie: reject [nr] <komenda> <kod> <powod>")
         return
     komenda = argumenty[0]
     if not argumenty[1].isdigit():
@@ -416,7 +459,8 @@ def polecenie_reject(argumenty):
 
 
 def polecenie_alert(argumenty):
-    polaczenie = wybierz_polaczenie([])
+    numer, argumenty = _rozdziel_numer(argumenty, tylko_istniejacy=True)
+    polaczenie = wybierz_polaczenie(numer)
     if polaczenie is None:
         return
 
@@ -445,41 +489,281 @@ def polecenie_alert(argumenty):
     print(f"wyslano alert: payload={len(payload_b)}B podpis={len(podpis_b)}B")
 
 
-def polecenie_tx(argumenty):
-    if argumenty:
-        print("popraw polecenie, poprawne uzycie: tx")
-        return
-    polaczenie = wybierz_polaczenie([])
-    if polaczenie is None:
-        return
-    tx = polaczenie.ostatnia_tx
-    if tx is None:
-        print("brak odebranej wiadomosci tx na tym polaczeniu")
-        return
+def btc(satoshi):
+    """Kwota w satoshi jako tekst w BTC (bez bledow zaokraglen float)"""
+    znak = "-" if satoshi < 0 else ""
+    satoshi = abs(satoshi)
+    return f"{znak}{satoshi // 100_000_000}.{satoshi % 100_000_000:08d} BTC"
+
+
+def wypisz_tx(tx, ile=10):
     print(f"tx: {tx['hash']}")
-    print(f"  wersja={tx['wersja']} wejscia={tx['wejscia']} wyjscia={tx['wyjscia']} rozmiar={tx['rozmiar']} B")
+    print(f"  wersja={tx['wersja']} segwit={'tak' if tx['segwit'] else 'nie'} rozmiar={tx['rozmiar']} B "
+          f"waga={tx['waga']} lock_time={tx['lock_time']}")
+    print(f"  wejscia ({tx['wejscia']}) - skad pochodza srodki:")
+    for i, we in enumerate(tx["lista_wejsc"][:ile], 1):
+        if we["coinbase"]:
+            print(f"   {i:>3}  coinbase: nowe monety z wydobycia bloku")
+        else:
+            print(f"   {i:>3}  wyjscie {we['indeks']} transakcji {we['poprzednia_tx']}")
+    if tx["wejscia"] > ile:
+        print(f"        ... i jeszcze {tx['wejscia'] - ile}")
+    razem = sum(wy["wartosc"] for wy in tx["lista_wyjsc"])
+    print(f"  wyjscia ({tx['wyjscia']}), razem {btc(razem)}:")
+    for i, wy in enumerate(tx["lista_wyjsc"][:ile], 1):
+        typ, adres = opisz_skrypt(wy["skrypt"])
+        print(f"   {i:>3}  {btc(wy['wartosc']):>20}  {typ:<14} {adres or ''}")
+    if tx["wyjscia"] > ile:
+        print(f"        ... i jeszcze {tx['wyjscia'] - ile}")
+    if not all(we["coinbase"] for we in tx["lista_wejsc"]):
+        print("  (oplaty nie da sie policzyc: wejscia wskazuja tylko poprzednie transakcje, bez kwot)")
 
 
-def polecenie_block(argumenty):
-    if argumenty:
-        print("popraw polecenie, poprawne uzycie: block")
+def _pobierz_i_wypisz_tx(polaczenie, hash_hex):
+    """getdata o transakcje, czekanie i wypisanie. Zwraca True, gdy sie udalo"""
+    tx = polaczenie.pobierz_tx(hash_hex)
+    if tx is not None:
+        wypisz_tx(tx)
+        return True
+    if polaczenie.nie_znaleziono:
+        print("wezel odpowiedzial notfound: nie ma tej transakcji "
+              "(wydaje tylko transakcje z mempoola, czyli jeszcze niewpisane do bloku)")
+    elif not polaczenie.aktywne:
+        print("polaczenie zostalo zerwane")
+    else:
+        print(f"brak odpowiedzi w ciagu {LIMIT_TX} sekund")
+    return False
+
+
+def polecenie_tx(argumenty):
+    numer, argumenty = _rozdziel_numer(argumenty)
+    if len(argumenty) > 1:
+        print("popraw polecenie, poprawne uzycie: tx [nr] [hash]")
         return
-    polaczenie = wybierz_polaczenie([])
+    polaczenie = wybierz_polaczenie(numer)
     if polaczenie is None:
         return
-    blok = polaczenie.ostatni_block
-    if blok is None:
-        print("brak odebranej wiadomosci block na tym polaczeniu")
+
+    if argumenty: # konkretna transakcja
+        hash_hex = argumenty[0].lower()
+        if not _czy_hash(hash_hex):
+            print("hash musi miec 64 znaki hex")
+            return
+        print(f"pobieram transakcje {hash_hex}...")
+        _pobierz_i_wypisz_tx(polaczenie, hash_hex)
         return
-    print(f"block: {blok['hash']}")
+
+    # bez hasha: najnowsza transakcja ogloszona przez wezel
+    ogloszone = list(polaczenie.ogloszone_tx)
+    for hash_hex in reversed(ogloszone[-3:]): # gdy najnowszej juz nie ma, probujemy wczesniejszych
+        print(f"najnowsza transakcja ogloszona przez wezel: {hash_hex}, pobieram...")
+        if _pobierz_i_wypisz_tx(polaczenie, hash_hex) or not polaczenie.aktywne:
+            return
+
+    if polaczenie.ostatnia_tx is not None:
+        print("ostatnia odebrana transakcja:")
+        wypisz_tx(polaczenie.ostatnia_tx)
+    elif not ogloszone:
+        print("wezel nie ogloszil jeszcze zadnej transakcji - poczekaj kilka sekund i sprobuj ponownie")
+
+
+def wypisz_block(blok):
+    wysokosc = lancuch.wysokosc(blok["hash"])
+    print(f"block: {blok['hash']}" + (f"  (wysokosc {wysokosc})" if wysokosc is not None else ""))
     print(f"  prev={blok['prev_hash']}")
     print(f"  merkle={blok['merkle_root']}")
-    print(f"  czas={blok['czas']} bits={blok['bits']} nonce={blok['nonce']}")
+    czas = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(blok["czas"]))
+    print(f"  czas={czas} bits={blok['bits']:#010x} nonce={blok['nonce']}")
     print(f"  tx_count={blok['tx_count']} rozmiar={blok['rozmiar']} B")
     for i, h in enumerate(blok["tx_hashes"][:5], 1):
         print(f"    tx[{i}] {h}")
     if len(blok["tx_hashes"]) > 5:
         print(f"    ... i jeszcze {len(blok['tx_hashes']) - 5}")
+    if blok["transakcje"]:
+        coinbase = blok["transakcje"][0]
+        print(f"  nagroda w coinbase (nagroda za blok + oplaty): "
+              f"{btc(sum(wy['wartosc'] for wy in coinbase['lista_wyjsc']))}")
+    print("  poprawnosc bloku:")
+    wyniki = sprawdz_blok(blok)
+    for nazwa, ok, opis in wyniki:
+        print(f"    [{'OK' if ok else 'BLAD'}] {nazwa}: {opis}")
+    print("  => blok " + ("POPRAWNY" if all(ok for _, ok, _ in wyniki) else "NIEPOPRAWNY"))
+
+
+def _pobierz_i_wypisz_block(polaczenie, hash_hex):
+    print(f"pobieram blok {hash_hex}...")
+    blok = polaczenie.pobierz_block(hash_hex)
+    if blok is not None:
+        wypisz_block(blok)
+    elif polaczenie.nie_znaleziono:
+        print("wezel odpowiedzial notfound: nie ma tego bloku")
+    elif not polaczenie.aktywne:
+        print("polaczenie zostalo zerwane")
+    else:
+        print(f"brak odpowiedzi w ciagu {LIMIT_BLOKU} sekund")
+
+
+def polecenie_block(argumenty):
+    numer, argumenty = _rozdziel_numer(argumenty)
+    if len(argumenty) > 1:
+        print("popraw polecenie, poprawne uzycie: block [nr] [hash]")
+        return
+    polaczenie = wybierz_polaczenie(numer)
+    if polaczenie is None:
+        return
+    if argumenty:
+        hash_hex = argumenty[0].lower()
+        if not _czy_hash(hash_hex):
+            print("hash musi miec 64 znaki hex")
+            return
+        _pobierz_i_wypisz_block(polaczenie, hash_hex)
+        return
+    blok = polaczenie.ostatni_block
+    if blok is None:
+        print("brak odebranej wiadomosci block na tym polaczeniu (pobierz: block <hash> albo findblock)")
+        return
+    wypisz_block(blok)
+
+
+def znajdz_hash_bloku(polaczenie, wysokosc):
+    """Hash bloku na danej wysokosci: kolejne getheaders od najblizszego znanego punktu lancucha
+
+    Kazdy pobrany naglowek musi laczyc sie z poprzednim i miec poprawny proof-of-work.
+    """
+    znany = lancuch.hash_na(wysokosc)
+    if znany is not None:
+        return znany
+    w, hash_hex = lancuch.najblizszy_ponizej(wysokosc)
+    print(f"szukam od znanego bloku na wysokosci {w}: {wysokosc - w} naglowkow do pobrania "
+          f"(po {MAX_HEADERS} w jednej wiadomosci headers)")
+    zapytan = 0
+    while w < wysokosc:
+        naglowki = polaczenie.pobierz_headers([hash_hex])
+        if not naglowki:
+            print("wezel nie odeslal naglowkow" if polaczenie.aktywne else "polaczenie zostalo zerwane")
+            return None
+        blad = sprawdz_naglowki(naglowki, hash_hex)
+        if blad:
+            print(f"niepoprawne naglowki od wezla: {blad}")
+            return None
+        for i, n in enumerate(naglowki, 1):
+            punkt = lancuch.hash_na(w + i)
+            if punkt is not None and punkt != n["hash"]:
+                print(f"naglowek na wysokosci {w + i} niezgodny z punktem kontrolnym - inny lancuch")
+                return None
+            lancuch.dodaj(w + i, n)
+        w += len(naglowki)
+        hash_hex = naglowki[-1]["hash"]
+        zapytan += 1
+        if zapytan % 5 == 0:
+            print(f"  ... wysokosc {w}")
+    return lancuch.hash_na(wysokosc)
+
+
+def polecenie_findblock(argumenty):
+    # tu jedna liczba to zawsze wysokosc; dwie: numer polaczenia i wysokosc
+    if not (1 <= len(argumenty) <= 2) or not all(a.isdigit() for a in argumenty):
+        print("popraw polecenie, poprawne uzycie: findblock [nr] <wysokosc>")
+        return
+    polaczenie = wybierz_polaczenie(argumenty[:-1])
+    if polaczenie is None:
+        return
+    wysokosc = int(argumenty[-1])
+    najwyzszy = polaczenie.version["wysokosc"] if polaczenie.version else 0
+    if wysokosc > najwyzszy:
+        print(f"wezel zna tylko {najwyzszy} blokow - nie ma bloku na wysokosci {wysokosc}")
+        return
+    start = time.monotonic()
+    hash_hex = znajdz_hash_bloku(polaczenie, wysokosc)
+    if hash_hex is None:
+        return
+    print(f"blok na wysokosci {wysokosc}: {hash_hex} (znaleziony w {time.monotonic() - start:.1f} s)")
+    _pobierz_i_wypisz_block(polaczenie, hash_hex)
+
+
+def _lista_magazynu(typ):
+    transakcje, bloki = magazyn.ostatnie()
+    lista = transakcje if typ == "tx" else bloki
+    if not lista:
+        print(f"magazyn jest pusty - najpierw pobierz {'transakcje: tx' if typ == 'tx' else 'blok: block <hash> albo findblock'}")
+        return
+    print(f"{'transakcje' if typ == 'tx' else 'bloki'} w magazynie (ostatnie {min(10, len(lista))} z {len(lista)}):")
+    for h in lista[-10:]:
+        print(f"  {h}")
+
+
+def polecenie_sendtx(argumenty):
+    numer, argumenty = _rozdziel_numer(argumenty)
+    if not argumenty:
+        _lista_magazynu("tx")
+        return
+    if len(argumenty) > 1:
+        print("popraw polecenie, poprawne uzycie: sendtx [nr] <hash z magazynu | transakcja w hex>")
+        return
+    tekst = argumenty[0].lower()
+    if _czy_hash(tekst):
+        bajty = magazyn.tx(tekst)
+        if bajty is None:
+            print("nie ma tej transakcji w magazynie (sendtx bez argumentow pokazuje, co jest)")
+            return
+    else:
+        try:
+            bajty = bytes.fromhex(tekst)
+            tx = odczytaj_tx(bajty)
+        except ValueError as blad:
+            print(f"to nie jest poprawna transakcja w hex: {blad}")
+            return
+        magazyn.dodaj_tx(tx["hash"], bajty)
+    polaczenie = wybierz_polaczenie(numer)
+    if polaczenie is None:
+        return
+    tx = odczytaj_tx(bajty)
+    if not polaczenie.wyslij_tx(bajty):
+        print("polaczenie nie jest aktywne")
+        return
+    print(f"wyslano tx {tx['hash']} ({len(bajty)} B)")
+
+
+def polecenie_sendblock(argumenty):
+    numer, argumenty = _rozdziel_numer(argumenty)
+    if not argumenty:
+        _lista_magazynu("block")
+        return
+    if len(argumenty) > 1 or not _czy_hash(argumenty[0].lower()):
+        print("popraw polecenie, poprawne uzycie: sendblock [nr] <hash z magazynu>")
+        return
+    bajty = magazyn.block(argumenty[0].lower())
+    if bajty is None:
+        print("nie ma tego bloku w magazynie (sendblock bez argumentow pokazuje, co jest)")
+        return
+    polaczenie = wybierz_polaczenie(numer)
+    if polaczenie is None:
+        return
+    if not polaczenie.wyslij_block(bajty):
+        print("polaczenie nie jest aktywne")
+        return
+    print(f"wyslano block {argumenty[0].lower()} ({len(bajty)} B)")
+
+
+def polecenie_headers(argumenty):
+    numer, argumenty = _rozdziel_numer(argumenty)
+    if not (1 <= len(argumenty) <= 2) or not _czy_hash(argumenty[0].lower()) \
+            or (len(argumenty) == 2 and not argumenty[1].isdigit()):
+        print(f"popraw polecenie, poprawne uzycie: headers [nr] <hash_od> [ile, najwyzej {MAX_HEADERS}]")
+        return
+    ile = min(int(argumenty[1]), MAX_HEADERS) if len(argumenty) == 2 else MAX_HEADERS
+    naglowki = lancuch.naglowki_po([argumenty[0].lower()], limit=ile)
+    if not naglowki:
+        print("nie znam naglowkow po tym bloku - najpierw pobierz je (findblock albo getheaders)")
+        return
+    polaczenie = wybierz_polaczenie(numer)
+    if polaczenie is None:
+        return
+    if not polaczenie.wyslij_headers(naglowki):
+        print("polaczenie nie jest aktywne")
+        return
+    print(f"wyslano headers: {len(naglowki)} naglowkow")
+
 
 def polecenie_disconnect(argumenty):
     polaczenie = wybierz_polaczenie(argumenty) # numer z argumentu albo jedyne polaczenie
@@ -505,7 +789,7 @@ def polecenie_loglevel(argumenty):
 
     logi.ustaw_poziom(poziom) # zmienia tylko to, co widac na ekranie
 
-    print(f"poziom logów na ekranie: {poziom} (plik {logi.PLIK_LOGU} dostaje zawsze wszystko)")
+    print(f"poziom logow na ekranie: {poziom} (plik {logi.PLIK_LOGU} dostaje zawsze wszystko)")
 
 
 def polecenie_help(argumenty):
@@ -518,18 +802,23 @@ def polecenie_help(argumenty):
     print("     peers [ile]             pokaz poznane adresy (domyslnie 20 najswiezszych)")
     print("     crawl [ile] [rundy]     odpytaj wezly z rejestru o ich adresy")
     print("     stats                   podsumowanie rejestru adresow")
-    print("     inv                     pokaz ostatnie inventory (inv/getdata)")
-    print("     getdata <hash> [typ]    popros o obiekt (domyslnie block, mozna tx)")
-    print("     getblocks <loc> [stop]  popros o inventory blokow")
-    print("     getheaders <loc> [stop] popros o naglowki blokow")
-    print("     message [tekst]         wyslij diagnostyczne message albo pokaz ostatnie")
-    print("     reject ...              wyslij reject albo pokaz ostatnio odebrany")
-    print("     alert [payload] [sig]   wyslij alert (hex) albo pokaz ostatni")
-    print("     tx                      pokaz ostatnia odebrana transakcje")
-    print("     block                   pokaz ostatni odebrany blok")
+    print("     inv [nr]                pokaz ostatnie inventory (inv/getdata)")
+    print("     inv [nr] <tx|block> <hash>...  wyslij inv: \"mam te bloki/transakcje\"")
+    print("     getdata [nr] <hash> [typ]  popros o obiekt (domyslnie block, mozna tx)")
+    print("     getblocks [nr] <loc> [stop]  popros o inventory blokow")
+    print("     getheaders [nr] <loc> [stop]  popros o naglowki blokow")
+    print("     message [nr] [tekst]    wyslij diagnostyczne message albo pokaz ostatnie")
+    print("     reject [nr] ...         wyslij reject albo pokaz ostatnio odebrany")
+    print("     alert [nr] [payload] [sig]  wyslij alert (hex) albo pokaz ostatni")
+    print("     tx [nr] [hash]          pobierz najnowsza ogloszona transakcje (albo te o hashu)")
+    print("     block [nr] [hash]       pobierz blok i sprawdz poprawnosc (bez hasha: ostatni odebrany)")
+    print("     findblock [nr] <wys>    znajdz blok na danej wysokosci w lancuchu, pobierz i sprawdz")
+    print("     sendtx [nr] [hash|hex]  wyslij transakcje (tx); bez argumentu: lista w magazynie")
+    print("     sendblock [nr] [hash]   wyslij blok (block); bez argumentu: lista w magazynie")
+    print("     headers [nr] <hash> [ile]  wyslij do 2000 znanych naglowkow po bloku <hash>")
     print("     disconnect [nr]         rozlacz sie z wezlem")
     print("                             [nr] mozna pominac, gdy jest tylko jedno polaczenie")
-    print("     loglevel [poziom]       pokaz albo zmień poziom logów na ekranie")
+    print("     loglevel [poziom]       pokaz albo zmien poziom logow na ekranie")
     print("                             (debug, info, warning, error)")
     print("     help                    pomoc")
     print("     exit                    wyjscie")
@@ -552,6 +841,10 @@ POLECENIA = {
     "alert": polecenie_alert,
     "tx": polecenie_tx,
     "block": polecenie_block,
+    "findblock": polecenie_findblock,
+    "sendtx": polecenie_sendtx,
+    "sendblock": polecenie_sendblock,
+    "headers": polecenie_headers,
     "disconnect": polecenie_disconnect,
     "loglevel": polecenie_loglevel,
     "help": polecenie_help,

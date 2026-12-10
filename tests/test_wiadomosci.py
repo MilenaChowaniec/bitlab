@@ -67,6 +67,16 @@ class TestWytnijWiadomosci(unittest.TestCase):
         with self.assertRaises(ValueError):
             wytnij_wiadomosci(zepsuta)
 
+    def test_zla_suma_pominieta_reszta_czytana(self):
+        zepsuta = bytearray(zbuduj_ping(12345))
+        zepsuta[-1] ^= 0xFF
+        bufor = bytearray(zbuduj_ping(1)) + zepsuta + bytearray(zbuduj_ping(2))
+        zle = []
+        wiadomosci = wytnij_wiadomosci(bufor, przy_zlej_sumie=zle.append)
+        self.assertEqual([odczytaj_pong(t) for _, t in wiadomosci], [1, 2]) # dobre przed i po zlej
+        self.assertEqual(zle, ["ping"])
+        self.assertEqual(bufor, bytearray()) # zla tez zostala wycieta z bufora
+
 
 class TestVarint(unittest.TestCase):
 
@@ -173,6 +183,10 @@ class TestVersion(unittest.TestCase):
         self.assertEqual(v["wysokosc"], 0)
         self.assertEqual(v["widzi_nas"]["ip"], "135.181.141.137") 
         self.assertEqual(v["widzi_nas"]["port"], 8333)
+
+    def test_flaga_relay(self):
+        self.assertEqual(zbuduj_version("1.2.3.4", 8333)[-1], 0) # domyslnie bez ogloszen transakcji
+        self.assertEqual(zbuduj_version("1.2.3.4", 8333, relay=True)[-1], 1)
 
     def test_version_wezla_z_dluga_nazwa(self):
         tresc = struct.pack("<iQq", 70016, 1033, 1_700_000_000)
